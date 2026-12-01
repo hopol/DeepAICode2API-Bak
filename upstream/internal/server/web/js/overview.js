@@ -18,30 +18,54 @@ function setHealth(cls, text) {
   el.appendChild(mk("span", null, text));
 }
 
+// 最近一次 /health 响应：切换语言时直接重画侧边栏文案，不必重发网络请求。
+var lastHealth = null;
+
+// renderHealth 把 /health 响应画到侧边栏健康胶囊与版本标上。
+function renderHealth(h) {
+  if (!h) return;
+  lastHealth = h;
+  var ready = h.ready || 0, total = h.accounts || 0;
+  var degraded = h.degraded || 0;
+  var healthCls = "";
+  if (total === 0) healthCls = "";
+  else if (ready > 0) healthCls = degraded > 0 ? "warn" : "ok";
+  else healthCls = "warn";
+  // 只报 ready/total 会把“刚被 429 打了一下”和“真坏了”混成一团，
+  // 所以后端另下 degraded（错误还新鲜的账号数），这里显式带出来。
+  var text = degraded > 0
+    ? t("账号 {a}/{b} 就绪 · {d} 个近期失败 · 模型 {c}", { a: ready, b: total, d: degraded, c: h.models || 0 })
+    : t("账号 {a}/{b} 就绪 · 模型 {c}", { a: ready, b: total, c: h.models || 0 });
+  setHealth(healthCls, text);
+  // 侧边栏收起后只剩一颗小圆点，完整文案放 tooltip 里，不至于丢信息。
+  $("#health").title = text;
+  renderVersion(h.version);
+  $("#upstream").textContent = t("机器指纹 {m} · 默认 {d}",
+    { m: h.machine_id || t("不可用"), d: h.default_model || "-" });
+}
+
+// reapplyHealthLang 在切换语言时用缓存的 /health 数据立即刷新侧边栏。
+export function reapplyHealthLang() {
+  if (lastHealth) renderHealth(lastHealth);
+}
+
 // loadHealth 拉 /health 并刷新状态胶囊与机器指纹行。
 //
 // 这是唯一保留在本模块里的请求：它是纯展示数据，失败也只是把胶囊画成
 // 「不可达」，不参与任何业务状态。
 export function loadHealth() {
-  fetch("/health").then(function (r) { return r.json(); }).then(function (h) {
-    var ready = h.ready || 0, total = h.accounts || 0;
-    var degraded = h.degraded || 0;
-    var healthCls = "";
-    if (total === 0) healthCls = "";
-    else if (ready > 0) healthCls = degraded > 0 ? "warn" : "ok";
-    else healthCls = "warn";
-    // 只报 ready/total 会把“刚被 429 打了一下”和“真坏了”混成一团，
-    // 所以后端另下 degraded（错误还新鲜的账号数），这里显式带出来。
-    var text = degraded > 0
-      ? t("账号 {a}/{b} 就绪 · {d} 个近期失败 · 模型 {c}", { a: ready, b: total, d: degraded, c: h.models || 0 })
-      : t("账号 {a}/{b} 就绪 · 模型 {c}", { a: ready, b: total, c: h.models || 0 });
-    setHealth(healthCls, text);
-    // 侧边栏收起后只剩一颗小圆点，完整文案放 tooltip 里，不至于丢信息。
-    $("#health").title = text;
-    renderVersion(h.version);
-    $("#upstream").textContent = t("机器指纹 {m} · 默认 {d}",
-      { m: h.machine_id || t("不可用"), d: h.default_model || "-" });
-  }).catch(function () { setHealth("err", t("不可达")); });
+  fetch("/health").then(function (r) { return r.json(); }).then(renderHealth)
+    .catch(function () { setHealth("err", t("不可达")); });
+}
+
+// renderSealBadge 在账号列表表头展示状态文件加密态（来自 /admin/api/overview）。
+function renderSealBadge(d) {
+  var el = $("#acctSealBadge");
+  if (!el || d.encrypted === undefined) return;
+  el.classList.remove("hidden", "ok", "warn");
+  el.classList.add(d.encrypted ? "ok" : "warn");
+  el.__zh = undefined;
+  el.textContent = t(d.encrypted ? "状态文件已加密" : "状态文件未加密");
 }
 
 // renderOverview 画 KPI + 模型目录表（两块各自成函数：合在一起会超过本仓的
@@ -50,6 +74,7 @@ export function renderOverview(d) {
   renderKpis(d);
   renderRuntime(d);
   renderModels(d);
+  renderSealBadge(d);
   translateDom($("#tab-overview"));
 }
 
@@ -116,6 +141,15 @@ export function renderRuntime(d) {
     top ? top.code : t("无"),
     top ? (top.path + " ×" + fmtNum(top.count)) : t("暂无样本"), errCls));
 
+  var cooling = Number(d.proxy_cooling || 0);
+  var proofMode = d.proof || "off";
+  var quotaDue = Number(d.quota_due || 0);
+  box.appendChild(runtimeItem(
+    t("出口冷却 / 自证"),
+    fmtNum(cooling),
+    t("自证 {p} · 待复探 {q}", { p: proofMode, q: fmtNum(quotaDue) }),
+    cooling > 0 ? "warn" : ""));
+
   var meta = $("#runtimeMeta");
   if (meta) meta.textContent = t("进程内指标，重启清零");
 }
@@ -124,6 +158,16 @@ export function renderRuntime(d) {
 // 避免把「今天还没有请求」画成 0%（看起来像缓存完全没生效）。
 function hitRate(cached, total) {
   return total > 0 ? cached / total : NaN;
+}
+
+// freshTokens 是「既没读命中、也没写缓存」的 prompt token 量（今日）。
+//
+// 命中率的三段分解：读命中 / 写缓存 / 全新。只有第三段是真正的浪费——
+// 「写」是投资（新会话首轮、TTL 过期后的重写），下一笔请求就能兑现成读命中。
+// 不分开看，首轮大 prompt 的 0% 与「该命中却 miss」会混成同一个数字。
+function freshTokens(s) {
+  var fresh = (s.day_tokens_in || 0) - (s.day_cached_tokens || 0) - (s.day_cache_write_tokens || 0);
+  return fresh > 0 ? fresh : 0;
 }
 
 // renderKpis 画 KPI 卡片。
@@ -142,10 +186,12 @@ function renderKpis(d) {
     ["账号（就绪/总）", (d.ready || 0) + " / " + (d.accounts || 0)],
     ["今日 Token 入 / 出", fmtCompact(s.day_tokens_in) + " / " + fmtCompact(s.day_tokens_out)],
     ["缓存命中率（今日）", fmtPercent(hitRate(s.day_cached_tokens, s.day_tokens_in), s.day_tokens_in > 0),
-      t("累计 {r} · 命中 {c} / 入 {i}", {
-        r: fmtPercent(hitRate(s.total_cached_tokens, s.total_tokens_in), s.total_tokens_in > 0),
-        c: fmtCompact(s.total_cached_tokens),
-        i: fmtCompact(s.total_tokens_in)
+      t("读 {c} · 写 {w} · 全新 {f} / 入 {i}（累计命中 {r}）", {
+        c: fmtCompact(s.day_cached_tokens),
+        w: fmtCompact(s.day_cache_write_tokens),
+        f: fmtCompact(freshTokens(s)),
+        i: fmtCompact(s.day_tokens_in),
+        r: fmtPercent(hitRate(s.total_cached_tokens, s.total_tokens_in), s.total_tokens_in > 0)
       })]
   ];
   var box = $("#kpis");

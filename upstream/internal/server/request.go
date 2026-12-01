@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -52,6 +53,37 @@ func sessionAffinity(r *http.Request, payload map[string]any) string {
 	if a := affinityFor(r, payload); a != "" {
 		return a
 	}
+	sum, ok := prefixDigest(payload)
+	if !ok {
+		return ""
+	}
+	return "aa1-" + hex.EncodeToString(sum)
+}
+
+// prefixFingerprint 把「可缓存前缀」算成一个短标签（`pf-` + 8 字节 hex），
+// 只写进请求日志，不参与选号。
+//
+// 为什么要它：会话粘性只能证明「同一个 affinity 的请求落在同一个号上」，
+// 证明不了「客户端每轮真的发了同一段前缀」。前者对了而后者在变，命中率
+// 照样是 0——日志里同时有 affinity 与前缀指纹，才能把这两种情况分开：
+//   - 同一 affinity、前缀指纹每轮都变 → 客户端在重写 system / tools；
+//   - 同一 affinity、前缀指纹稳定但 cached_tokens=0 → 换号或上游 TTL 过期。
+//
+// 没有可缓存前缀（裸请求）时返回空串，与 sessionAffinity 的判定保持一致。
+func prefixFingerprint(payload map[string]any) string {
+	sum, ok := prefixDigest(payload)
+	if !ok {
+		return ""
+	}
+	return "pf-" + hex.EncodeToString(sum)
+}
+
+// prefixDigest 计算可缓存前缀的摘要：模型 + 系统提示 + tools。
+//
+// 这三样正是上游前缀缓存的分区键（实测换一个 prompt_cache_key 立刻 miss，
+// 见 poolsvc/sticky.go）；对话正文不参与——它每轮都在增长，参与哈希等于
+// 每轮换一个会话。
+func prefixDigest(payload map[string]any) ([]byte, bool) {
 	h := sha256.New()
 	h.Write([]byte(jsonx.StrOf(payload["model"])))
 	// 只有「有可缓存前缀」的请求才派生：没有 system / tools 的裸请求
@@ -76,9 +108,9 @@ func sessionAffinity(r *http.Request, payload map[string]any) string {
 		}
 	}
 	if !hasPrefix {
-		return ""
+		return nil, false
 	}
-	return "aa1-" + hex.EncodeToString(h.Sum(nil)[:8])
+	return h.Sum(nil)[:8], true
 }
 
 // hashSystemMessages 把 system / developer 角色的消息内容写进哈希，
@@ -183,11 +215,47 @@ func (s *Server) nextAccount(r *http.Request) *deepai.Account {
 	return s.Store.NextAccountGroup(s.requestGroup(r))
 }
 
+// proxyClientCache 按代理串复用上游客户端（零值可用，自带锁）。
+type proxyClientCache struct {
+	mu      sync.Mutex
+	clients map[string]*deepai.Client
+}
+
+func (p *proxyClientCache) getOrCreate(proxyRaw string, build func() *deepai.Client) *deepai.Client {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.clients == nil {
+		p.clients = map[string]*deepai.Client{}
+	}
+	if c, ok := p.clients[proxyRaw]; ok {
+		return c
+	}
+	c := build()
+	p.clients[proxyRaw] = c
+	return c
+}
+
+func (p *proxyClientCache) setLane(lane string) {
+	p.mu.Lock()
+	for _, c := range p.clients {
+		c.SetLane(lane)
+	}
+	p.mu.Unlock()
+}
+
+func (p *proxyClientCache) snapshot() []*deepai.Client {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]*deepai.Client, 0, len(p.clients))
+	for _, c := range p.clients {
+		out = append(out, c)
+	}
+	return out
+}
+
 // clientFor 返回账号绑定的上游客户端（按代理缓存）。
 //
-// 专属出口要先过一道可用性探测（proxyUsable）：代理串解析成功不等于能穿透，
-// 2026-11-22 线上就存在 16 个「从未真正生效」的住宅代理（缺 scheme 导致
-// 静默退回全局出口）。探测未过或未知时沿用全局客户端，行为与修复前一致。
+// 专属出口要先过一道可用性探测（proxyUsable）：探测未过或冷却中时沿用全局客户端。
 func (s *Server) clientFor(acct *deepai.Account) *deepai.Client {
 	if acct == nil || strings.TrimSpace(acct.Proxy) == "" {
 		return s.Up
@@ -197,22 +265,14 @@ func (s *Server) clientFor(acct *deepai.Account) *deepai.Client {
 	if !s.proxyUsable(acct) || s.proxyCooling(acct) {
 		return s.Up
 	}
-	s.proxyMu.Lock()
-	defer s.proxyMu.Unlock()
-	if s.proxyClients == nil {
-		s.proxyClients = map[string]*deepai.Client{}
-	}
-	if c, ok := s.proxyClients[acct.Proxy]; ok {
+	return s.proxyClients.getOrCreate(acct.Proxy, func() *deepai.Client {
+		c := deepai.NewClientWithProxy(acct.Proxy)
+		// 代理出口的客户端也要上报上游车道，否则走代理的账号探到的 lane_version 到不了控制台。
+		c.LaneHook = s.noteUpstreamLane
+		// 运行期可调项（车道 / 签到预算）由客户端拉取，不再逐项推送。
+		c.Runtime = s.runtimeConfig
 		return c
-	}
-	c := deepai.NewClientWithProxy(acct.Proxy)
-	// 代理出口的客户端也要上报上游车道，否则走代理的账号探到的 lane_version
-	// 就到不了控制台（s.Up 只覆盖直连）。
-	c.LaneHook = s.noteUpstreamLane
-	// 运行期可调项（车道 / 签到预算）由客户端拉取，这里不再逐项注入。
-	c.Runtime = s.runtimeConfig
-	s.proxyClients[acct.Proxy] = c
-	return c
+	})
 }
 
 // historyStats 统计本次请求回喂给上游的历史规模：消息条数与是否带系统提示。

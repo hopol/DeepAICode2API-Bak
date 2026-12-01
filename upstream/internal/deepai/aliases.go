@@ -34,6 +34,7 @@ const (
 	HeaderInstance          = model.HeaderInstance
 	HeaderCheckIn           = model.HeaderCheckIn
 	HeaderBeacon            = model.HeaderBeacon
+	HeaderProof             = model.HeaderProof
 	CodeSessionBusy         = model.CodeSessionBusy
 	CodeLaneUnsupported     = model.CodeLaneUnsupported
 	CodeSocialLogin         = model.CodeSocialLogin
@@ -64,6 +65,7 @@ const (
 	PathSessionTurn         = model.PathSessionTurn
 	PathSignIn              = model.PathSignIn
 	PathExchange            = model.PathExchange
+	PathExchangeV2          = model.PathExchangeV2
 	PathUsageSummary        = model.PathUsageSummary
 	PathSpeechToText        = model.PathSpeechToText
 	PathAttachments         = model.PathAttachments
@@ -71,6 +73,7 @@ const (
 	PathGravityDisplay      = model.PathGravityDisplay
 	PathGravityImpression   = model.PathGravityImpression
 	DefaultOrigin           = model.DefaultOrigin
+	AlternateOrigin         = model.AlternateOrigin
 	DefaultModel            = model.DefaultModel
 )
 
@@ -85,4 +88,5 @@ var (
 	KeyFingerprint        = model.KeyFingerprint
 	ShortHash             = model.ShortHash
 	DefaultModelEntry     = model.DefaultModelEntry
+	SignInOrigin          = model.SignInOrigin
 )
