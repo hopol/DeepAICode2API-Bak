@@ -1,0 +1,239 @@
+# 改造记录 · 条目 115–144
+
+> [docs/changes.md](../changes.md) 的分卷之一（条目编号连续，跨卷引用按 `条目 N` 定位）。
+> 全部条目的索引与「版本 → 条目」对照表在 [索引](../changes.md)。
+
+---
+
+## 115. 2026-12-04 文档与治理债：README 拆分、覆盖率补包、changes 分卷、控制台布局（v0.2.0）
+
+**背景**：一次针对「架构 / 分层 / 文档规范」的深度扫描。结论是架构与分层不用再动
+（`internal/server` 仍有 2,595 行控制面，但再拆一次要动 9,364 行同包白盒测试，收益边际化），
+真正的债在文档与治理门禁上。
+
+**改动**：
+
+1. **README 拆分**（994 → 227 行，英文 1,084 → 228 行）。正文只留「概览 + 快速开始 +
+   接口摘要 + 架构与目录 + 文档地图 + License」，其余整节平移成独立文档：
+   `docs/protocol.md`（原 §一）、`docs/models.md`（§二）、`docs/api.md`（§三）、
+   `docs/config.md`（§五）、`docs/pool.md`（§六）、`docs/console.md`（§七）、
+   `docs/deploy.md`（§九 + §九·五）、`docs/limitations.md`（§十）。
+   平移时**章节编号保持原样**，跨文件引用改写成 `docs/pool.md` §6.4 这类形式，
+   所以仓库里既有的 `§6.4` / `§10.1` 一类引用仍然命中。英文版只保留总览与快速开始
+   （深度文档仅中文），双份手写翻译的同步成本从 1,000 行降到 200 行。
+2. **`docs/changes.md` 分卷**（7,682 行 / 492 KB → 190 行索引 + 5 个分卷）。
+   索引保留「版本 → 条目」对照表与倒序清单，正文按编号落到
+   `docs/changes/entries-XXX-YYY.md`；跨仓的 `docs/changes.md §N` 引用由脚本批量改指到具体卷。
+3. **覆盖率门禁补包**：此前只盖 12 个包，`model` / `observe` / `sse` / `machine` /
+   `credimport` 等 10 个包没有下限（重构静默掉覆盖率时 `go test ./...` 依旧全绿）。
+   现在 `internal/...` 下 22 个包全部有阈值，并新增「漏设即失败」断言：任何跑出覆盖率
+   却没登记的包都会让 CI 红。
+4. **包文档补齐**：22 个 internal 包中只有 `deepai` / `gateway` 缺 package 注释（其余 20 个
+   早已有），补上后 `go doc` 全部有话说；顺手把 `deepai/pkce.go` 里误写成
+   `// Package-level note` 的文件级注释改名，避免被误认成包文档。
+5. **控制台布局**：`.content` 补 `margin:0 auto`（此前只有 `max-width:1360px`，宽屏下内容
+   贴左边距）；侧边栏收起时 `.brand-mark`（项目 Logo）与品牌文字一起隐藏，顶部只留折叠箭头，
+   移动端抽屉里再复原。
+6. **去重**：`internal/server/admin.go` 的 `mask()` 与 `deepai.MaskSecret()` 是逐字相同的两份
+   实现（8 处调用），改成一行委托。
+
+**验证**：`go test ./...` 全绿（695 个顶层用例 / 22.4k 行测试）；`scripts/lint.sh --no-test`
+（gofmt / vet / 反向依赖门禁 / 全部前端 ES module 语法 + 冒烟）通过；
+`scripts/coverage-gate.sh` 22/22 通过；README 与 docs 相对链接由一次性脚本校验无断链。
+
+## 116. 2026-12-04 出口冷却自锁：2 小时零成功请求的根因与修复（v0.2.1）
+
+**现象**（v0.2.0 部署后 4 小时）：`/healthz` 一切正常（12/12 ready、lane 8），但数据面自
+17:18 起没有一次成功推理；日志里 85×200 / 92×499 / 9×502，最后 2 小时只有 499
+（每 ~5 分钟 3 并发、延迟稳定 29.6–30.2 s、`output_len=0`）。
+
+**三层证据**：
+
+1. **签到全程超时**：`/admin/api/overview` → `attempts 82 / blocked 82 / timeouts 79 /
+   p50=p95=30s`；请求日志 16 条 `签到阻塞了推理请求 ms=10000 timed_out=true`。
+   每个推理请求先白等 10 s 签到预算，再卡上游，客户端 30 s 放弃 → 499。
+2. **上游 dial 落在污染 IP 上**：12 个账号 `last_err` 全是
+   `dial tcp 23.234.30.5x / 31.13.94.x / 66.220.146.x / 108.160.165.x / 185.60.216.x:443:
+   connect: connection timed out`；本机 `getent hosts api.deepai.org` 也返回这些地址
+   （每次不同），`1.1.1.1` 给的又是另一个 —— 受限网络里的 DNS 污染。
+3. **出口本身是好的**：拿账号绑定的**同一个出口** + 账号 Key 直发一次
+   `chat/completions` → **HTTP 200 / 7.1 s（SSE）**；mihomo 的 3 条 socks5h 出口也能
+   打到上游（426 = 车道不对，链路通）。
+
+**根因：冷却参与了「走不走专属出口」的决策，形成自锁**。
+
+```go
+// 修复前 request.go:265
+if !s.proxyUsable(acct) || s.proxyCooling(acct) { return s.Up }  // → 全局出口 = 直连
+// 直连失败后 upstream.go 仍把失败记到同一个出口 key 上 → 冷却续到上限 10 min
+```
+
+出口抖动一次 → 进冷却 → 退直连 → 直连必撞污染 IP 超时 → 失败又把冷却续期 →
+出口永远用不上。而出口预检（每 10 分钟一次、全部成功，日志 11 条「出口代理可用」）
+只写探测缓存，**不清冷却台账**，所以自愈不了。
+
+**修复（3 处，v0.2.1）**：
+
+- `useAccountExit` 只按「预检是否通过」决定走不走专属出口；**冷却台账退回它原本的用途**
+  ——只影响 `PickAvoiding` 的调度排序，不改写路径选择；
+- `recordProbeResult`：预检成功顺手 `proxyHealth.Report(key, true)` 清冷却
+  （冷却中不发真实请求，不在这里清就永远清不掉）；
+- `clientFor` 改调 `useAccountExit`，注释写明事故与取舍。
+
+**验证**：新增 `TestProvenExitBeatsCooldown` 锁住三条断言（预检通过后冷却中仍走专属出口 /
+预检成功清冷却 / 预检失败只更新缓存不进冷却）；`TestWAF403CoolsExitWithoutBlankingAccount`
+等既有出口用例行为不变；`go test ./...` + `-race` + 覆盖率门禁（22 包）全绿。
+
+**线上恢复**：`systemctl restart` 清空进程内冷却/探测台账 → 20 s 内预检通过 →
+现场 chat 200（`finish=stop`，内容正常返回）→ 部署 v0.2.1 后固定修复。
+
+**教训**：「降级到另一条链路」必须同时满足「另一条链路真的可能更好」。在 DNS 被污染的
+网络里，直连不是降级，是必挂；把 A 链路的失败记到 B 链路的账上，会让降级变成永久。
+
+## 117. 2026-12-04 部署与清理合并成一条命令（`scripts/deploy-vm.sh`）+ 一次真实的清理事故（v0.2.1 之后，无版本号变更）
+
+**背景**：liziai 是「root + systemd + 单二进制」，既不走 docker compose 也不走工作站换镜像。
+两次人工上线（v0.2.0 / v0.2.1）都是手敲 `scp → sha256 → install → restart`，两次都漏了
+同一件事：旧回滚副本与本地 `dist/` 残留没人清；GHCR 的 tag 也要另开一段手工命令。
+「清理」依赖记性，就等于没有。
+
+**改动**：
+
+1. **`scripts/deploy-vm.sh`**：把六件事绑成一条命令 —— scp → sha256 双侧核对 →
+   备份旧版（`<bin>.rollback-<版本>`）→ install → restart → `/healthz` **版本号**
+   门禁（失败打印日志并自动回滚）→ 清理（线上回滚副本只留 `KEEP_ROLLBACK`=1 份、
+   本地 `dist/` 只留本次产物与最近两份 notes、GHCR 只留当前 + 上一版）。
+   支持 `-n` 干跑、`--build` 先构建、`--prune-registry` 单独清镜像。
+2. **健康门禁看版本而不是状态码**：旧进程还在、或二进制没换成功时 `/healthz` 也回 200，
+   只看 200 等于没门禁。
+3. **`scripts/release.sh`** 结尾补 notes 清理（只留最近两份），与 dist 二进制清理对齐。
+4. **`docs/deploy.md`** 新增「方式三：VM（systemd）部署 + 清理」，把保留策略写成脚本调用。
+
+**一次真实事故（同轮，已修复）**：`--prune-registry` 第一版里 `keep` 是**多行**的 id 列表，
+却用 `case " $keep " in *" $id "*)` 做匹配 —— 行边界是换行不是空格，于是两个「保留版本」
+也被判成待删，GHCR 上的 `v0.2.0` / `v0.2.1` / `latest` 三个 tag 被删光（只剩 4 个无标签
+平台清单）。修复：`keep` 压成单行；加两道闸 —— 带 tag 版本少于 3 个直接跳过、
+`keep` 为空一律不删。恢复：按 tag 重跑 `image.yml`（`gh workflow run image.yml -f ref=vX.Y.Z`）
+重建镜像，先 v0.2.0 再 v0.2.1，让 `latest` 落回当前版。教训：**删除类逻辑的第一版必须先干跑**，
+且「保留集合」的空值必须当作硬错误而不是「没有要保留的」。
+
+## 118. 2026-12-05 客户端 0.3.57 例行同步：协议面零变更，只跟 `AppVersion` + 模型目录 31 条（v0.2.2）
+
+**触发**：例行扫描。官方更新源 `latest.yml` 从 **0.3.56** 变为 **0.3.57**
+（`releaseDate` 2026-12-04T21:51:55Z；x64 604,299,520 B / sha512 `iiKOoRVk…`、
+arm64 582,719,568 B / sha512 `E5uKEwmK…`），本机桌面端仍是 0.3.56。
+
+**核实（白盒）**：下载包 sha512 与 `latest.yml` 逐字节一致；`app.asar` 的 `package.json`
+版本 0.3.57（`t3codeCommitHash: d102cc93bf4d`）。解 NSIS 的 `$PLUGINSDIR/app-64.7z` 后，
+`server.asar` → `apps/server/dist/binCli-WqHUqYio.mjs`（**12,162,751 B，与 0.3.56 的
+`binCli-Dsgaa8Vz.mjs` 同尺寸**）：全文件 diff 只有 5 处 —— Sentry `debugId`、
+三个 import chunk 改名、`sourceMappingURL`。也就是说 `src/deepai/*`（车道头、签到、
+`laneProof`、`machineId`、`openai-completions` 请求体构造）**逐字节未变**。
+
+| 复核项 | 0.3.56 | 0.3.57 |
+| --- | --- | --- |
+| `app.asar` | 36,137,633 B / 2,386 条目 | 36,138,139 B / 2,386 条目（只改 `dist-electron/main.cjs` +255 B、`snapShot-*.cjs`） |
+| `server.asar` | 270,813,420 B / 26,712 条目 | 299,240,637 B / 29,150 条目（新增 `@anthropic-ai/claude-agent-sdk-win32-x64` 等编排运行时，不进推理链路） |
+| `X-DeepAI-Code-*` / `/deepai_code/*` 字面量 | 6 个头 | 逐条相同 |
+| `DEEPAI_LANE_HEADERS` | 车道 8 | 车道 8，逐字节相同 |
+| 原生 helper `t3-resource-monitor.exe` | sha256 `2c30b735…` | `6c3ec81a…`（`--attest` 一问一答形态未变，调用参数在 `binCli` 里未改） |
+
+**线上实测（住宅出口 + 真号）**：`/deepai_code/models` 200、`/deepai_code/theos` 200
+（`lane_version: 8`，`check_in.nonce` 照常下发，字段集合仍 `balance / check_in / enabled /
+granted / lane_version / packages / purchased / refresh_at`）；车道 **9 仍 426**
+（`lane_version_unsupported`）。→ 协议面零变更，只把 `deepai.AppVersion` 跟到 0.3.57。
+
+**模型目录漂移**（`/models` 2026-12-05 实测，**31 条 / 11 免费 / 20 付费**，上一轮记的是 28）：
+新增免费 `inkling-2-mini`（320k / 131k，text+image）、付费 `minimax-m4`（3 Theos）与
+`step-5`（3 Theos / 64k 输出）；其余 28 条逐字段不变，`default` 仍 `glm-5.3-flash`。
+
+**改动**：`internal/model/types.go`（`AppVersion` 0.3.56 → 0.3.57 + 注释）；
+`docs/protocol.md`（版本链 + PKCE 范围）、`docs/recon.md`（新增 0.3.57 复核块）、
+`docs/models.md`（31 条 + 3 行）、`docs/limitations.md` / `docs/config.md` / `docs/deploy.md`
+（版本字面量）、`README.md` / `README.en.md`（模型数 + 客户端声明版本链）。
+
+**本机升级 + 清理**：官方安装包 `/S` 静默安装 0.3.56 → **0.3.57**，装完
+`app.asar` / `server.asar` / `t3-resource-monitor.exe` 与安装包解出的文件 **sha256 逐字节一致**
+（`app.asar` `e74e102d…`、`server.asar` `ca6a22e1…`、helper `6c3ec81a…`）。随后删除安装包、
+NSIS 解包目录与 asar 解包副本；`deepai-code-desktop-updater` 缓存与 `Downloads` 里均无旧安装包
+（上一轮已清），旧版本没有独立目录（Electron 原地覆盖）。
+
+**验证**：`go test ./...` + `scripts/lint.sh`（`gofmt` / `go vet` / 覆盖率红线）。
+**教训**：同尺寸的 `binCli` 不能当成「没变」——必须做内容 diff；反过来，`server.asar` 涨
+28 MB 也不等于协议变了，先看增长落在哪个依赖上，再决定要不要读协议代码。
+
+## 119. 2026-12-06 出口抖动根治（预检续检空窗 + `not_available` 出口级冷却 + 代理池收敛）与 `deploy-vm.sh` GHCR 截断修复（v0.2.3）
+
+**触发**：2026-12-06 例行巡检发现两项隐藏风险：
+1. `scripts/deploy-vm.sh --prune-registry -n` 干跑显示 `cut` 取的是最老保留版（`v0.2.1` index `13:32:15Z`），
+   因 Buildx 先推 4 个平台子清单再推 index（早 1–3 秒），`< "$cut"` 会把 `v0.2.1` 自己的 4 个平台子清单一起删掉；
+   同时 `prune_registry` 内 3 处 `${var//a/b}` 属于 bashism，在 Debian/Ubuntu 的 `dash` `/bin/sh` 下会直接报错。
+2. 线上 `liziai` 日志每 10 分钟成批出现 `签到预热未完成 … dial tcp 128.x/202.x/108.x:443: connection timed out`
+   （直连撞 DNS 污染），且部分账号 `last_err` 反复记录 `401 not_available`（UR 共享出口 IP 漂移）。
+
+**根因与修复**：
+
+1. **`scripts/deploy-vm.sh`**：`cut` 改取「最新待删带 tag 版本」的 `updated_at`（`head -n $((count - 2)) | tail -n 1`），
+   无标签清单用 `<= "$cut"` 清理并增加非空保护；`${keep// /}` 与 `${names//|/,}` 改为 POSIX `tr`。
+   实操清理 `v0.2.0` 后，GHCR 保留 10 个版本，通过 OCI Registry API 逐一确认 `v0.2.2` / `v0.2.1` / `latest`
+   各自 4/4 子清单均 200，`v0.2.0` 已 404。
+2. **`internal/server/proxyhealth.go`**：`exitProber.check()` 原先在 10 分钟 `proxyProbeTTL` 过期时直接返回
+   `usable=false` 并起异步探测（5–14s），导致健康出口每 10 分钟瞬断 5–14s、把流量甩回无全局代理的直连撞 DNS 污染。
+   改为 **stale-while-revalidate**：曾验证通过的出口在后台续检期间继续放行，仅当续检明确失败后才撤销；
+   并给 `probeExit` 的临时 `&http.Transport{}` 补上 `defer tr.CloseIdleConnections()`，消除每 10 分钟遗留的空闲连接池。
+3. **`internal/model/errors.go` + `internal/server/upstream.go`**：新增 `HTTPError.NotAvailable()`
+   并在 `AuthFailed()` 中排除 `CodeNotAvailable`（出口 IP 判 VPN 不是账号 Key 失效）；`openModel` 将
+   `looksLikeHTML(payload) || httpErr.NotAvailable()` 统一作为出口级拒绝处理——冷却对应出口、摘掉会话粘性、
+   不惩罚无辜账号，直接换其他出口重试；顺手清理 `request.go` / `upstream.go` 中遗留的旧注释与损坏 UTF-8 字节。
+4. **`liziai` 代理池收敛**：实测原 5 条中 `edge-3:7125` 已漂移为 `401 not_available`、`edge-1:7167` 为非粘性轮换、
+   `edge-1:7173` 在复验中翻成 `401 not_available`；通过 URnetwork API 补筛并收敛为 3 条实测粘性 200 出口
+   （`edge-1:7119` SA unique、`edge-4:7143` TR residential、`edge-3:7137` CL `152.231.78.133`），
+   12 号均分 4 号/出口，`checkin 12/12`、`ready 12 / degraded 0 / quota_fresh 12`。
+
+**验证**：新增 `TestExitProberStaleWhileRevalidate`、`TestNotAvailableCoolsExitWithoutBlankingAccount` 及
+`TestHTTPErrorAuthFailed` 的 `not_available` 用例；`scripts/lint.sh` + `scripts/coverage-gate.sh`（22/22）+
+`go test -race ./...` 全绿。
+
+## 120. 2026-12-06 代码审计 P1 四项收口（v0.2.4）
+
+**背景**：2026-12-06 对全仓架构、分层、耦合与并发卫生扫描后，收掉 4 项最小高收益 P1 改动（不动架构边界与白盒测试布局）。
+
+**改动**：
+
+1. **出口客户端缓存回收**（`internal/server/request.go`、`lifecycle.go`、`admin_actions.go`）：`proxyClientCache` 新增 `prune(active)`，在 `adminAssignProxy` / `adminClearProxy` / `adminRemove` 落盘后剔除不再被任何账号引用的代理客户端并调用 `CloseIdleConnections()`；`clientFor` 与 `pruneProxyClients` 统一用 `proxyKey` / `strings.TrimSpace` 归一，消除换池后的连接池滞留。
+2. **收敛 `applyLane` 为单一拉取真源**（`internal/server/lane.go`、`request.go`）：移除 `applyLane` 里多余的 `s.Up.SetLane` 与 `proxyClientCache.setLane` 推送路径，直连与各出口代理客户端均由 `Runtime`（`s.runtimeConfig`）统一拉取当前车道。
+3. **`checkInStore` 值嵌入消除零值竞态**（`internal/deepai/client.go`、`checkin.go`）：`Client.checkIns` 由指针改为值嵌入并在 `state()` 加锁懒初始化 map，去掉无锁的 `if c.checkIns == nil` 分支，零值 `&deepai.Client{}` 并发调用同样 `-race` 无竞态。
+4. **后台签到预热感知出口拒绝**（`internal/server/warmcheckin.go`）：`WarmCheckIns` 收到 `401 not_available` 或 WAF HTML 错误页时提前冷却该出口（不标账号 error）；当本次确实经专属出口发出并成功时解除冷却。
+
+**验证**：新增 `TestProxyClientCachePrunesRetiredExits`、`TestWarmCheckInsCoolsNotAvailableExit`，扩展 `TestRuntimeConfigIsPulled`（真实独立代理客户端拉取 `applyLane`）与 `TestStateForLazilyInitializes`（8 协程零值并发 `-race`）；`scripts/lint.sh`、`scripts/coverage-gate.sh`（22/22）与 `go test -race ./internal/deepai ./internal/server` 全绿。
+
+## 121. 2026-12-06 代码审计 P2 四项收口（v0.2.5）
+
+**背景**：紧接 P1 收口，落地代码审计中 4 项可读性与对称性整理（零外部行为变化）。
+
+**改动**：
+
+1. **拆分 `openModel` 单次尝试**（`internal/server/upstream.go`）：256 行外循环拆成 `openModel`（预检 + 选号 / 排队 / 重试编排）与 `tryOpenAccount`（单账号执行：签到 / 发请求 / 出口级拒绝 / 形状回退 / 错误分类）。
+2. **Responses 流式翻译器迁入 `internal/gateway`**（`internal/gateway/responses_stream.go` + `responses_stream_test.go`，删除 `internal/server/responses_stream.go`）：与 `AnthropicBlockWriter` 对称，改为接收 `send func(event string, v any)` 回调并复用 `gateway.newID`（零新依赖），同时在 `sseWriter` 补 `sendJSON` 供 `anthropic.go` 与 `responses.go` 共用，顺手删掉只写不读的 `finishReason` 字段。
+3. **收窄前端控制台导出面**（`internal/server/web/js/{overview,table,theme,actions}.js`、`render/{accounts,keys}.js`）：移除 8 处仅文件内调用的冗余 `export`（`renderRuntime` / `rowMenu` / `maskEmail` / `maskWord` / `updateAcctPager` / `keyMenu` / `cmpVal` / `applyTheme`），并给测试专用导出 `finishCheckin` 补明注释。
+4. **修正 `proxyEgressKey` 注释口径**（`internal/server/admin_actions.go`）：写明 `u.Host` 保留完整主机名（含 URnetwork 子域名 token）与端口，不会把同 edge:port 下的不同隧道误合并。
+
+**验证**：`scripts/lint.sh`（含前端 ESM 语法 / `console-smoke.mjs`）、22 包 `scripts/coverage-gate.sh` 与 `go test -race ./internal/gateway ./internal/server` 全绿。
+
+## 122. 2026-12-06 客户端 0.3.58 同步与车道 8 → 9（v0.2.6）
+
+**触发**：2026-12-06 上午 10:26 观测到上游 `/theos` 的 `lane_version` 抬至 `9` 并开放 8 / 9 过渡窗口；13:48 官方三端更新源（`latest.yml` / `latest-mac.yml` / `latest-linux.yml`）发布 **0.3.58**（`releaseDate: 2026-12-06T05:48:49.860Z`，Linux `.deb` 172,258,120 B，sha512 `u5hIUD2Je/…` 逐字节一致）；15:45 实测上游已关闭车道 8（`/deepai_code/models` 与 `/deepai_code/theos` 车道 7 / 8 / 10 均返 `426 lane_version_unsupported`，仅车道 9 返 `200`，车道 9 `/chat/completions` `glm-5.3-flash` 200）。
+
+**白盒核对（0.3.57 `server.asar` vs 0.3.58 `app.asar`）**：
+
+- `apps/server/dist/binCli-*.mjs`：`DEEPAI_LANE_HEADERS["X-DeepAI-Code-Theos"]` 从 `"8"` 抬至 **`"9"`**；
+- 请求头集合（12 项，含 6 个核心头 + `X-Session-Affinity` + Connect 头）、端点集合、`X-DeepAI-Code-Proof` 实现与调用点、`X-DeepAI-Code-Beacon`、`machineId` 区域、`node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js`（`f0dd1d008d6c926d`，65,294 B）全部逐字符相同；
+- 嵌套 `@deepseek-ai/dsh-llm-pi-ai` 的 `openai-completions.js` 仅内联了 `openai-completions-reasoning.js` 辅助函数，无请求体字段变化；
+- 模型目录仍为 **31 条**（11 免费 / 20 付费，默认 `glm-5.3-flash`），逐 ID 与 0.3.57 零差异。
+
+**改动**：
+
+1. `internal/model/types.go`：`LaneVersion = "8"` → **`"9"`**，`AppVersion = "0.3.57"` → **`"0.3.58"`**；
+2. 同步测试锚点（`internal/deepai/client_test.go`、`internal/server/{lane,protocol_fixes}_test.go`、`internal/observe/metrics_test.go`）与文档（`README.md` / `README.en.md` / `docs/{protocol,config,deploy,limitations,changes}.md`）。
+
+**验证**：全量 `go test ./...`、`scripts/lint.sh`、`scripts/coverage-gate.sh` 全绿；`v0.2.6` 打包部署到 `liziai`，`/healthz` `lane=9 / lane_compiled=9 / lane_upstream=9 / lane_drift=0`、`ready=12`、公网 chat `200`。

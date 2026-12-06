@@ -1,3 +1,7 @@
+// Package deepai 是上游 DeepAI Code 的客户端：推理、模型目录、配额、签到与浏览器登录。
+//
+// 它只关心 wire protocol（路径 / 请求头 / Proof / 错误语义）与凭据本身，
+// 不知道号池、选号与持久化的存在——那些在 pool / poolsvc / store。
 package deepai
 
 import (
@@ -130,8 +134,8 @@ type Client struct {
 	// Proof 决定是否 / 如何发送 X-DeepAI-Code-Proof（off / random / helper）。
 	Proof ProofConfig
 
-	// checkIns 缓存每个 API Key 的签到挑战与心跳时间。
-	checkIns *checkInStore
+	// checkIns 缓存每个 API Key 的签到挑战与心跳时间（零值可用，自带锁）。
+	checkIns checkInStore
 }
 
 // NewClient 构造上游客户端（默认读取环境代理）。
@@ -179,7 +183,6 @@ func NewClientWithFingerprint(proxyRaw, userAgent string) *Client {
 		Instance:           newInstanceID(),
 		Proof:              ProofConfigFromEnv(),
 		BrowserFingerprint: true,
-		checkIns:           newCheckInStore(),
 		HTTP: &http.Client{
 			Transport: transport,
 			// 上游会 302 跳到登录页，跟随只会掩盖鉴权失败。

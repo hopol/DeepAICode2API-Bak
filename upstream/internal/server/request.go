@@ -235,12 +235,17 @@ func (p *proxyClientCache) getOrCreate(proxyRaw string, build func() *deepai.Cli
 	return c
 }
 
-func (p *proxyClientCache) setLane(lane string) {
+func (p *proxyClientCache) prune(active map[string]bool) []*deepai.Client {
 	p.mu.Lock()
-	for _, c := range p.clients {
-		c.SetLane(lane)
+	defer p.mu.Unlock()
+	var evicted []*deepai.Client
+	for k, c := range p.clients {
+		if !active[k] {
+			delete(p.clients, k)
+			evicted = append(evicted, c)
+		}
 	}
-	p.mu.Unlock()
+	return evicted
 }
 
 func (p *proxyClientCache) snapshot() []*deepai.Client {
@@ -253,20 +258,43 @@ func (p *proxyClientCache) snapshot() []*deepai.Client {
 	return out
 }
 
+// pruneProxyClients 回收不再被任何账号使用的出口客户端并关闭其空闲连接。
+func (s *Server) pruneProxyClients() {
+	if s == nil || s.Store == nil {
+		return
+	}
+	active := make(map[string]bool)
+	for _, a := range s.Store.Accounts() {
+		if a == nil {
+			continue
+		}
+		if p := strings.TrimSpace(a.Proxy); p != "" {
+			active[p] = true
+		}
+	}
+	for _, c := range s.proxyClients.prune(active) {
+		closeClientIdle(c)
+	}
+}
+
 // clientFor 返回账号绑定的上游客户端（按代理缓存）。
 //
-// 专属出口要先过一道可用性探测（proxyUsable）：探测未过或冷却中时沿用全局客户端。
+// 专属出口要先过一道可用性探测（proxyUsable）：首次未探过或探测失败时沿用全局客户端；
+// 冷却台账不改写路径选择，只影响调度排序（判据见 useAccountExit）。
 func (s *Server) clientFor(acct *deepai.Account) *deepai.Client {
-	if acct == nil || strings.TrimSpace(acct.Proxy) == "" {
+	key := proxyKey(acct)
+	if key == "" {
 		return s.Up
 	}
-	// 出口冷却中（连续传输失败 / 被 WAF 拦的 HTML 403）也退回全局出口：
-	// 这是「自动降级」而不是「弃号」——账号仍可继续服务，只是不再从这条出口出去。
-	if !s.proxyUsable(acct) || s.proxyCooling(acct) {
+	// 出口冷却中（连续传输失败 / 被 WAF 拦的 HTML 403）**不再改写路径选择**：
+	// 预检通过就用这条出口（见 useAccountExit）；冷却只影响调度排序。
+	// 2026-12-04 事故：冷却中退全局出口（本机没配 = 直连）→ 撞 DNS 污染超时 →
+	// 失败又记回同一条出口，冷却续到上限，出口再也用不上。
+	if !s.useAccountExit(acct) {
 		return s.Up
 	}
-	return s.proxyClients.getOrCreate(acct.Proxy, func() *deepai.Client {
-		c := deepai.NewClientWithProxy(acct.Proxy)
+	return s.proxyClients.getOrCreate(key, func() *deepai.Client {
+		c := deepai.NewClientWithProxy(key)
 		// 代理出口的客户端也要上报上游车道，否则走代理的账号探到的 lane_version 到不了控制台。
 		c.LaneHook = s.noteUpstreamLane
 		// 运行期可调项（车道 / 签到预算）由客户端拉取，不再逐项推送。
