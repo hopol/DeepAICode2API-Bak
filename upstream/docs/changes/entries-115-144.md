@@ -237,3 +237,212 @@ NSIS 解包目录与 asar 解包副本；`deepai-code-desktop-updater` 缓存与
 2. 同步测试锚点（`internal/deepai/client_test.go`、`internal/server/{lane,protocol_fixes}_test.go`、`internal/observe/metrics_test.go`）与文档（`README.md` / `README.en.md` / `docs/{protocol,config,deploy,limitations,changes}.md`）。
 
 **验证**：全量 `go test ./...`、`scripts/lint.sh`、`scripts/coverage-gate.sh` 全绿；`v0.2.6` 打包部署到 `liziai`，`/healthz` `lane=9 / lane_compiled=9 / lane_upstream=9 / lane_drift=0`、`ready=12`、公网 chat `200`。
+
+## 123. 2026-12-08 出口池定时自愈 + 0.3.58 本机升级与 recon 补块（无协议变更，v0.2.6 之后）
+
+**触发**：例行扫描（`latest.yml` 仍 0.3.58，协议面无需同步）后按要求做两件事：① 本机桌面端补到
+0.3.58 并把 recon 缺的复核块补上；② 线上出口质量退化（6 小时里 208 次签到 182 次 blocked、91 次
+`not_available` 出口冷却）→ 重筛出口，并把重筛做成定时任务。
+
+**0.3.58 本机升级与 recon**：`latest.yml` x64 sha512 与下载包逐字节一致（`tb1AjFi9…`，593,769,576 B），
+Authenticode `Valid`（`CN="Deep AI, Inc"`）；`/S` 静默安装 171 s，装完 `app.asar` / `server.asar` /
+`t3-resource-monitor.exe`（sha256 `2396752c…` / `fe2225a8…` / `af2940d4…`）与安装包内 `app-64.7z`
+解出的文件逐字节一致；`package.json` 0.3.58（`t3codeCommitHash: f6113cd46649`）。补进 `docs/recon.md`
+的复核块是本轮新验的硬数据：`binCli` 12,162,751 → **12,853,033 B**（`binCli-DOPKxloe.mjs`，与 0.3.57
+的「同尺寸轮」不同）、装好的 `binCli` 里 `DEEPAI_LANE_HEADERS = { "X-DeepAI-Code-Theos": "9", … }`、
+6 个 `X-DeepAI-Code-*` 头齐全、顶层 `openai-completions.js` 指纹仍 `f0dd1d008d6c926d`。安装包与解包目录
+（2.6 GB）与 updater 缓存 `installer.exe`（567 MB）已清。
+
+**出口重筛（URnetwork）**：`unique_exit` + `exit_class=residential` 在 48 个国家全部 `no_unique_supply`
+（住宅级粘性 IP 依旧没有供给）；既有 58 个 client 按车道 9 全量复筛只剩 3 条 200，159 次 `rotate-exit`
+**0 命中**；新建共享隧道约 60 条命中率 ~1/8。关键教训：**curl 筛出来的出口 ≠ 网关实拿的出口**
+（共享隧道每次新连接可能落不同 IP），所以判定必须走网关自身路径 —— 用
+`POST /admin/api/checkin {"id":…}` 逐号验。首轮 4 条出口按网关路径只有 7/12，剔掉两条翻车的重分配后
+**12/12**；最终池子 3 条 × 4 号。生产同时把 `PROXY_POOL` 换成 **`PROXY_POOL_FILE=/etc/deepaicode2api.pool.txt`**
+（mtime 热重载，改池不再需要重启）。
+
+**出口池自愈（新脚本 `scripts/pool-heal.py` + systemd timer）**：每 30 分钟一轮 —
+① 用网关路径判死（每条出口取 2 个号探，两个都失败且错误属出口类才算死；失败是「直连撞 DNS 污染」
+的 `dial tcp 31.13/108.160/173.252…` 时先等 20 s 复探，实测救回过 1 次误杀）；
+② 清理：无主死出口从池里摘掉并删 UR client，池外孤儿 client 每轮开头清（UR 计划上限按 active proxy 算，
+垃圾会挡住增补）；
+③ 增补：`rotate-exit` → 新建候选（最多 20 次，curl 预筛 + 分配真号走网关复验）→ 都不成把号挪到最闲出口；
+④ 池子少于 `POOL_TARGET`（默认 3）时增补一条并用真号验，失败回滚。
+只原子写池文件，不重启、不打断在途请求；单实例锁 25 分钟陈旧自愈。验证过三条分支：健康（3–5 s 结束）、
+无主死出口（插假 URL 一轮清掉并恢复原池）、池外 client 清理（删掉 1:1 实验遗留 2 条）。
+
+**落地**：`deepaicode2api-poolheal.timer`（`OnCalendar=*:05/30`）+ `.service`（oneshot，15 min 超时），
+`/root/pool_heal.py` 是 `scripts/pool-heal.py` 的部署拷贝。切换后 `/healthz` `ready=12 / quota_fresh=12 /
+lane=9 / lane_drift=0`，9 分钟窗口 20×200 且 **0 次** `not_available` 冷却。
+
+**遗留**：共享住宅隧道的出口 IP 会漂（实测 ro/hk 两条 30–60 分钟就翻），timer 只能「发现即换」，
+拿不到粘性 IP；探测未通过时退直连撞 DNS 污染这条是网关代码面的既有行为，本轮未改。
+
+---
+
+## 124. 2026-12-09 模型目录 31 → 32 条 + 出口池「只降不升」根因（v0.2.7）
+
+**触发**：例行扫描客户端与上游协议面，并复查出口池。
+
+**协议面（零变更）**：官方 `latest.yml` 仍是 `0.3.58`（`version` / `releaseDate` / x64+arm64 两个 sha512
+与 12-06 逐字节相同，没有新包），因此 `AppVersion` / `LaneVersion` 不动。线上生产 `/healthz` 回
+`lane=9 / lane_compiled=9 / lane_upstream=9 / lane_drift=0`、`ready=12 / degraded=0`，说明「仅车道 9 通过」
+的门槛至今没松也没紧。客户端侧 6 个头、端点集合、`X-DeepAI-Code-Proof`、心跳、机器指纹、请求体构造器
+全部维持 0.3.58 的复核结论。
+
+**模型目录 31 → 32（11 免费 / 21 付费，`default` 仍 `glm-5.3-flash`）**：车道 9 + 真号实测，
+只有三处字段变动 ——
+① 免费 `mimo-2.6-flash` **重新上线**（320k / 131k / text+image，12-04 曾下线）；
+② `mimo-2.6-pro` 由免费改为 **1 Theos**；
+③ `muse-ember` 改名 **`Muse Ember 1.1`**，`contextWindow` 320,000 → **1,048,576**。
+第 ③ 项是**标称值**变化：11-20 的实测表里它 320k 完整，网关按实测值处理（`internal/respstate` 走通用
+cap 320k），目录值原样透传给客户端 —— 否则客户端会按 1M 组请求，实测仍会被上游截断。
+`mimo-2.6-flash` 的 140k 表项在它下线期间一直保留，重新上线即自动生效（`internal/respstate/budget.go`
+注释同步）。代码面因此**只有注释与文档变动**，没有逻辑改动。
+
+**出口池「只降不升」根因（`scripts/pool-heal.py`）**：线上池子从 §123 落地的 3 条退化到 **1 条**，
+12 个号全挤在同一条共享住宅隧道上；timer 每轮日志都是「池 1 账号 12 出口 1 → 活 … → 无需替换」。
+原因是 `main()` 里 `topup()` 被放在 `if not dead: return 0` 之后 —— **只有本轮判出死出口时才会增补**，
+健康轮直接 return，于是池子一旦因为判死 / 清孤儿掉到 `POOL_TARGET` 以下就再也补不回来。
+修法是把增补移出分支（判死逻辑不变，只是不再提前 return），健康轮也跑一次 `topup`。
+
+**验证**：`go test ./...`、`scripts/lint.sh`、`scripts/coverage-gate.sh` 全绿；`python3 -m py_compile
+scripts/pool-heal.py` 通过，线上手动跑一轮把池子补回 `POOL_TARGET`，`/healthz` 保持 `ready=12 /
+lane_drift=0`，且新增出口用真号走网关验过才落池。
+
+**同轮追加：目录刷新 / 车道探测走的是直连（v0.2.8）**：上线 v0.2.7 后点「刷新模型目录」报
+`dial tcp 108.160.169.185:443: connect: connection timed out` —— `Server.RefreshModels` 与
+`Server.RefreshLane` 用的是全局客户端 `s.Up`（**不带账号出口**），其余所有上游调用早已改成
+`s.clientFor(acct)`。直连在 12-04 之后必撞 DNS 污染，所以线上目录一直停在 31 条（那份目录是直连
+还能通时拉的），车道值则是靠 `/theos` 响应的 `LaneHook` 兜着才对上 9。两处调用点改为
+`s.clientFor(acct)`，复用出口缓存与冷却逻辑（出口不可用时仍回退 `s.Up`，行为不变）。
+
+**出口池增补实测（2026-12-09，v0.2.8 之后，脚本侧）**：修完 `topup` 后线上立刻开始尝试补到
+`POOL_TARGET=3`，但**新建出口整批被上游拒**——按国家试 `us/gb/de/jp/sg/ca/fr/nl/au/br/pl` 共 11 条、
+又单试 8 条美国（含与在用的 `by-us-fmt-5-edge-4` 同边缘），**19/19 全返 `not_available`**
+（`DeepAI is not available with a VPN`），而池里那条老出口照常 200。即：UR 共享隧道的**新 client IP
+当前整体被上游判 VPN**，与出口国家 / 边缘无关；粘性住宅级（`unique_exit`）仍是零供给（§123 结论未变）。
+池子因此只能停在 1 条（12 号共用），`/healthz` `ready=12 / degraded=0` 不受影响。
+
+同轮另修两处「会让好出口被误判」的脚本问题：
+
+- **增补冷却**：增补失败后写 `/root/.pool_topup_fail`，3 小时内不再重试 —— 否则每轮 30 分钟都要
+  新建 / 删除 20 条 UR client（约 3.5 分钟），既浪费也会撞 UR 的建 client 频率限制；
+- **新出口要等网关预检**：`probe_account` 一次就下结论会误杀 —— 网关对专属出口有后台预检
+  （`proxyUsable`），预检落缓存前请求退**直连**，直连撞 DNS 污染 → `dial tcp … timeout`。
+  改为 `probe_settled()`（4 次 × 12 s）。改完复测，失败原因就从「超时」变成诚实的
+  `not_available`，证明判定链路本身是对的。
+
+**遗留**：池子仍是 1 条出口，且这条的 IP 也会漂 —— 一旦漂到被判 VPN 的段上，12 个号会同时不可用。
+要恢复冗余只能换出口供给源（UR 之外），这属于采购决策，本轮不做。
+
+**再补一处副作用**：增补失败的那次探测会把被借用的号打成 `degraded`（`/healthz` 从 `ready=12`
+掉到 11，靠后台预热才慢慢洗回来）。回滚后对同一个号再签一次（`probe_account(donor)`）即可立即恢复，
+已加进 `topup()` 的失败分支。
+
+**出口供给再验（2026-12-09 16:00–16:35，用户给了 4 条候选 + 按国家扫 + rotate-exit）**：
+
+- 用户给的 4 条（`by-us-fmt-5-edge-0/7`）**`/theos` 与 `/chat/completions` 都返 `not_available`**；
+  出口 IP `104.207.63.195 / 151.123.177.246 / 151.123.177.112 / 151.123.178.106` 全部属
+  **AS200373 3xK Tech GmbH（托管机房）**，而池里那条能用的 `152.231.78.133` 是
+  **AS27651 ENTEL CHILE S.A.（住宅 ISP）** —— 上游的「VPN」判定基本等于「机房 ASN」。
+- 对这 4 条各 `rotate-exit` 3 次（12 个新 IP，`3xK` / `209.50.189.x` / `104.207.62.x`）**全 BLOCK**。
+- 按国家新建 12 条：`cl` **OK**（且每次都落到同一个 `152.231.78.133`）；`mx`（TOTAL PLAY）/ `vn`（Viettel）/
+  `ph`（PLDT）虽是住宅 ISP 也 BLOCK；`br` / `cr` 是机房；`ar` / `th` / `id` / `in` / `ke` 直接拿到
+  `AS38365 百度` 的 IP。→ **当前唯一干净的出口就是这条 CL 住宅对端，新建多少条都指向同一个 IP，
+  加池子不产生冗余**。
+- 顺带清掉探测留下的 13 个池外 UR client（UR 的 active proxy 数会挡增补），池文件仍 1 条；
+  12 个号手动签到一轮后 `/healthz` `ready=12 / quota_fresh=12 / degraded=0 / lane=9 / models=32`。
+
+**出口供给再验之二（2026-12-09 17:24–18:00，手动跳过冷却 + 定向扫 + 去重修正）**：
+
+- **「只有 CL 干净」这句话要收回一半**：手动跑一轮 `topup` 补进一条 `tw` 隧道，出口 IP
+  `111.247.41.17` 属 **AS3462 Data Communication Business Group（HiNet 住宅）**，网关 `probe_settled`
+  通过、真号签到 200 —— 说明判定看的还是**出口 IP 的 ASN**，不是国家；`tw` 这条隧道只是恰好落在
+  HiNet 段上。定向复扫 8 国（`tw`→ArcNode / `vn`→VIET DIGITAL / `ph`→OCTOPUS / `mx`→Lumina /
+  `ro`→DIGI / `hk`→HGC / `br`→3xK / `co`→Lumina）**全 BLOCK**，即新建 client 落在住宅段的概率
+  仍接近抽奖，能把池子撑起来靠运气。
+- **同 IP 被当成新出口（脚本 bug）**：17:36 定时器轮又补一条 `cl`，出口 IP 与池内第一条**完全相同**
+  （`152.231.78.133`），但它被写进池文件当成第 3 条 —— `/healthz` 只数账号、看不出来，实际冗余仍是 1 条。
+- **隧道挂死也判「增补成功」（脚本 bug）**：去重后 17:47 又补一条 `cl`（`:7155`），`probe_settled`
+  那一瞬过了，随后整条隧道 `curl` 连 `example.com` 都 000、网关返回 `not_available` —— 假阳性。
+- **修法（`scripts/pool-heal.py`）**：`create_exit()` 新增 `avoid` 参数，候选除了过 `curl_ok` 预筛，
+  还要 ① 能用 `https://api.ipify.org` 取到**自己的出口 IP**（取不到直接判废，正是上面那条挂死隧道的形态），
+  ② 该 IP 不与池内已在用的 IP 重复（`topup` / `try_replace` 都传入，`try_replace` 排除自己那条）。
+  改完再跑一轮：20 次新建全被判废，日志诚实给出「增补失败（新建耗尽）」，池子停在 2 条 —— 不再假增补。
+- **池子布局**：`cl`（`152.231.78.133`，AS27651 ENTEL CHILE）+ `tw`（`111.247.41.17`，AS3462 HiNet），
+  12 个号按 6/6 摊开（`assign-proxy {"reassign":true}` 走 `ProxyPool.Next()` 轮询），UR 侧只留这 2 条
+  client（无孤儿，没有挡增补的垃圾）。清掉重复 IP 那条与挂死的 `:7155` 后，`checkin 12/12 ok`、
+  `/healthz` `ready=12 / degraded=0 / quota_fresh=12 / lane=9 / models=32`。
+- **遗留**：`tw` 这条的 IP 同样会漂，漂到被判 VPN 的段就退回单出口 —— 判死 / rotate 由 timer 兜，
+  但真冗余仍取决于供给（UR 之外的住宅供给是采购决策）。
+
+## 125. 2026-12-10 客户端 0.3.59 同步：协议面零变更，只跟 `AppVersion`（v0.2.9）
+
+**触发**：例行扫描客户端版本与上游协议面。
+
+**客户端**：官方 `latest.yml` 从 `0.3.58` 跳到 **`0.3.59`**（`releaseDate` 2026-12-10T04:56:18.833Z；
+x64 `sha512` = `CohFURP…`（834,212,144 B）、arm64 = `qthW7DP…`（804,877,624 B）；本轮 `latest.yml`
+**没有 Linux `.deb` 条目**，0.3.58 时还有）。下载包 sha512 与 `latest.yml` 逐字节一致。
+
+**白盒复核（安装包 `app-64.7z` 解出 0.3.59，与本机 0.3.58 对比）**：
+
+| 复核项 | 0.3.58 | 0.3.59 |
+| --- | --- | --- |
+| `app.asar` | 36,141,118 B / 2,386 条目 | **36,220,909 B / 2,386 条目**（`package.json` 0.3.59，`t3codeCommitHash: 7ed769e697eb`） |
+| `server.asar` | 271,724,832 B / 26,699 条目 | **267,815,077 B / 25,790 条目** |
+| `binCli` | `binCli-DOPKxloe.mjs` 12,853,033 B | **`binCli-BcJSXLZT.mjs` 13,206,603 B** |
+| `DEEPAI_LANE_HEADERS` | `Theos:"9"` | **逐字符相同**（`Instance` 仍是每进程 `randomBytes(16).hex`） |
+| 6 个 `X-DeepAI-Code-*` 头 / 端点集合 / `deepAIBeacon` / 机器指纹 | — | **逐字符相同** |
+| Proof 输入（签到 `{n,a,m,i,v}` / 调用标签 `{n,b}`） | — | **逐字符相同**；helper 只加了超时与退避（首次 20 s、之后 5 s，失败暂停 5 s 翻倍至 60 s，快速失败换一个再问一次） |
+| 顶层 `@earendil-works/pi-ai` 请求体构造器 | 65,294 B / `f0dd1d00…` | **逐字节相同** |
+| `dsh-llm-pi-ai` 内联副本 / `pi-coding-agent` 的 `openai-completions` chunk | 64,433 B / 36,843 B | **逐字节相同** |
+
+**客户端侧新增（都在协议面外，网关不用跟）**：模型目录多认一个**可选** `compaction` 字段
+（`isValidCompactionPolicy` 校验后原样透传给 pi-ai，缺省时走默认）；每模型思考档位表
+`THINKING_LEVELS`；`REASONING_REPLAY_MODELS` 增加 `deepseek-v4.1-flash-fast`（该模型要回喂
+`reasoning_content`）；`binCli` 里 `DeepAIWebSearch.ts`（`/web_search` 托管扩展）整段移除；
+机器指纹读不到时上报 `deepai.machine_id_missing`；历史偏好落盘前做 sha256 去重；`resources/`
+新增 `opencode/` 目录（插件市场运行时）。与发行说明里的「插件 / 技能 / MCP 市场、自定义端点
+按模型带上下文与思考档位」一致。
+
+**上游与线上**：本机出口被上游判 VPN（`/theos` 与 `/chat/completions` 返 `401 not_available`），
+`/deepai_code/models`（车道 9 + 真号 `Api-Key`）**200，32 条 / 11 免费 / 21 付费**，`default` 仍
+`glm-5.3-flash`，逐字段与 12-09 相同，**上游尚未下发 `compaction`**。生产（liziai，v0.2.8）
+`/healthz` 回 `lane=9 / lane_compiled=9 / lane_upstream=9 / lane_drift=0`、`ready=12`、
+`degraded=0`、`models=32` —— 「仅 9 通过」的门槛在 0.3.59 发布后没有动。
+
+**改动**：`internal/model/types.go` 只把 `AppVersion` `"0.3.58"` → **`"0.3.59"`**（`LaneVersion`
+不动），`docs/*` 同步版本号与复核结论。**验证**：`go test ./...` 全绿；`/v1/models` 与线上
+目录逐字段一致。
+
+## 126. 2026-12-10 线上出口池更新：VPN 被拒的出口不再「可疑不动」（脚本侧，v0.2.9 之后）
+
+**现象**：线上池子 3 条出口、12 个号，定时器每轮都打 `可疑（非出口错误，不动） qgt0urvc
+查询 Theos: DeepAI is not available with a VPN`，但池文件与账号分配一动不动 —— 那 5 个号
+实际已经不可用（`/healthz` 只数账号状态，`ready=12` 看不出来）。
+
+**根因**：`find_dead()` 按 `EXIT_ERRORS`（含 `not_available` 错误**码**）判死，而上游这句
+拒绝只在 message 里写 `DeepAI is not available with a VPN`（带空格，没有错误码），于是
+落进「非出口错误 → 不动」分支。VPN 判定本来就是**出口级**的（同一条出口上两个号都回这句、
+别的出口上的号 200），所以它该按死出口处理。
+
+**修法**（`scripts/pool-heal.py`）：`find_dead()` 先按文案把 VPN 被拒的出口挑出来，扫完
+整池后再定 —— **至少一条别的出口活着**（或池子里就这一条，不换就彻底没服务）才判死并替换；
+全池同时被判 VPN 时不动（那多半是账号级封禁，rotate 与换出口都是白花时间）。顺带把
+`alive` 计数补进「复探通过」分支，避免全池判定被一条假死出口带偏。
+
+**现场处置（2026-12-10 20:20–20:30，liziai）**：
+
+1. 探活：`bpl1mc9k` 6 号 OK、`e3b8ua34` 1 号 OK、`qgt0urvc` 5 号全 `not_available`；
+2. 对 `qgt0urvc` `rotate-exit` 3 次，出口 IP 只在 `155.117.224.86 / .128` 之间翻（同 /24，
+   全被上游判 VPN），新建候选 20 次也全是 `not_available` → 按第三招把 5 个号挪到现有出口、
+   摘掉该出口并删 UR client（池 2 条，6/6）；
+3. 换上修好的脚本跑一轮：两条出口 `活`、`无需替换`，**增补成功** `hed0h7b4`（新出口一次过
+   `probe_settled`）→ 池回到 3 条；
+4. `assign-proxy reassign` 全量重分，12 个号 4/4/4；三条出口各探两个号全 OK，
+   `glm-5.3-flash` 真调 200（3.6 s），`/healthz` `ready=12 / degraded=0 / lane=9 / models=32`。
+
+**验证**：脚本逻辑用 6 条断言自检（单出口被判 VPN 要换 / 全池被判 VPN 不动 / 有活出口时判死 /
+非出口错误不动 / 混合错误仍不动 / 全活无死出口）；线上副本已同步（`/root/pool_heal.py`），
+timer 下一轮 20:35 起按新规则跑。

@@ -6,6 +6,67 @@
 
 > 抓包时间：应用版本 **0.3.20**（车道 4，2026-11-07 发布）。
 >
+> **2026-12-10 复核：客户端更新到 0.3.59（官方 `latest.yml` `releaseDate` 2026-12-10T04:56:18.833Z，x64 834,212,144 B / arm64 804,877,624 B，下载包 sha512 与 `latest.yml` 逐字节一致），车道仍是 9、协议面零变更，模型目录仍 32 条（逐字段与 12-09 零差异）。**
+> 白盒复核（本机 0.3.58 → 安装包 `app-64.7z` 解出 0.3.59）：`app.asar` 36,141,118 → **36,220,909 B**（均 2,386 条目，`package.json` 0.3.59 / `t3codeCommitHash: 7ed769e697eb`）、
+> `server.asar` 271,724,832 → **267,815,077 B**（26,699 → 25,790 条目）、`binCli` `binCli-DOPKxloe.mjs` 12,853,033 → **`binCli-BcJSXLZT.mjs` 13,206,603 B**。
+>
+> | 复核项 | 0.3.58 | 0.3.59 |
+> | --- | --- | --- |
+> | `DEEPAI_LANE_HEADERS` | `Theos:"9"` | **逐字符相同**（`Theos:"9"`，`Instance` 仍是每进程 `randomBytes(16).hex`） |
+> | 6 个 `X-DeepAI-Code-*` 头 / 端点集合 / 心跳 `deepAIBeacon` / 机器指纹 | — | **逐字符相同** |
+> | Proof 输入（签到 `{n,a,m,i,v}` / 调用标签 `{n,b}`）与常驻 JSONL helper | — | **逐字符相同**；helper 只加了超时与退避（首次 20 s、之后 5 s，失败暂停 5 s 翻倍至 60 s，快速失败会换一个再问一次） |
+> | 顶层 `@earendil-works/pi-ai` 请求体构造器 | 65,294 B / `f0dd1d00…` | **逐字节相同**（sha256 `f0dd1d00…`） |
+> | `dsh-llm-pi-ai` 内联副本 / `pi-coding-agent` 的 `openai-completions` chunk | 64,433 B / 36,843 B | **逐字节相同**（`3aae8673…`） |
+>
+> 客户端侧新增（都在协议面外，网关不用跟）：模型目录多认一个**可选** `compaction` 字段（`isValidCompactionPolicy` 校验后原样透传给 pi-ai）；
+> 每模型思考档位表 `THINKING_LEVELS`；`REASONING_REPLAY_MODELS` 增加 `deepseek-v4.1-flash-fast`（该模型要回喂 `reasoning_content`）；
+> `binCli` 里 `DeepAIWebSearch.ts`（`/web_search` 托管扩展）整段移除；机器指纹读不到时上报 `deepai.machine_id_missing`；历史偏好落盘前做 sha256 去重；`resources/` 新增 `opencode/` 目录（插件市场运行时）。
+> 官方 `latest.yml` 本轮只列 x64 / arm64 两个 `.exe`，**没有 Linux `.deb` 条目**（0.3.58 时还有）。
+>
+> 线上实测（2026-12-10）：本机出口被上游判 VPN（`/theos` 与 `/chat/completions` 返 `401 not_available`），
+> 但 `/deepai_code/models`（车道 9 + 真号 `Api-Key`）**200，32 条 / 11 免费 / 21 付费**，`default` 仍 `glm-5.3-flash`，
+> 逐字段与 12-09 相同，**上游尚未下发 `compaction`**。生产（liziai，v0.2.8）`/healthz` 回
+> `lane=9 / lane_compiled=9 / lane_upstream=9 / lane_drift=0`、`ready=12`、`degraded=0`、`models=32`。
+>
+> **2026-12-09 复核：客户端仍是 0.3.58（官方 `latest.yml` 的 `version` / `releaseDate` / 两个 sha512 与 12-06 逐字节相同，无新包），车道 9 仍被接受，协议面零变更；只有模型目录变了（31 → 32 条）。**
+> 线上生产（liziai，v0.2.6）`/healthz` 回 `lane=9 / lane_compiled=9 / lane_upstream=9 / lane_drift=0`、
+> `ready=12`、`degraded=0` —— 即「仅 9 通过」的门槛至今未动。
+>
+> 本轮 `/deepai_code/models`（车道 9 + 真号 `Api-Key`）实测 **32 条 / 11 免费 / 21 付费**，`default` 仍 `glm-5.3-flash`：
+> ① 免费 `mimo-2.6-flash` **重新上线**（320k / 131k / text+image，12-04 下线过）；
+> ② `mimo-2.6-pro` 由免费改为 **1 Theos**；
+> ③ `muse-ember` 改名 **`Muse Ember 1.1`**，`contextWindow` 320,000 → **1,048,576**（实测仍只吃 320k，
+> `internal/respstate` 的实测表按 320k 处理它，目录标称值原样透传）；
+> 其余 29 条逐字段未变。
+>
+> 未改动项（均逐项核对）：`DEEPAI_LANE_HEADERS`、6 个 `X-DeepAI-Code-*` 头、端点集合、
+> `X-DeepAI-Code-Proof`、心跳、机器指纹、顶层 `openai-completions.js`。本轮网关**只跟模型目录**，
+> 无需改代码即可吃 0.3.58 写出的凭据。
+>
+> **2026-12-06 复核到 0.3.58（`releaseDate` 2026-12-06T05:48:49.860Z；mac 05:39:48Z / linux 05:43:52Z）：唯一协议变更是车道 8 → 9 与 `AppVersion`，其余 6 个核心头、端点集合、`X-DeepAI-Code-Proof`、心跳、机器指纹、顶层 `openai-completions.js` 全部逐字符相同。**
+> 官方 `latest.yml`：x64 `sha512` = `tb1AjFi9…`（593,769,576 B）、arm64 `sha512` = `mCXslzSE…`（572,212,600 B），
+> Linux `.deb` `u5hIUD2Je/…`（172,258,120 B）；下载包 sha512 与 `latest.yml` 逐字节一致，Authenticode `Valid`（`CN="Deep AI, Inc"`）。
+> `app.asar` 的 `package.json` 为 0.3.58（`t3codeCommitHash: f6113cd46649`）。
+> 本机 0.3.57 → **0.3.58** 静默安装 171 s，装完 `app.asar` / `server.asar` / `t3-resource-monitor.exe`
+> （sha256 `2396752c…` / `fe2225a8…` / `af2940d4…`）与安装包内 `app-64.7z` 解出的文件 **sha256 逐字节一致**。
+>
+> | 复核项 | 0.3.57 | 0.3.58 |
+> | --- | --- | --- |
+> | `app.asar` | 36,138,139 B / 2,386 条目 | **36,141,118 B / 2,386 条目** |
+> | `server.asar` | 299,240,637 B / 29,150 条目 | **271,724,832 B / 26,699 条目** |
+> | `binCli` | `binCli-WqHUqYio.mjs` 12,162,751 B | **`binCli-DOPKxloe.mjs` 12,853,033 B**（+690 KB，增长不落在 `src/deepai/*`：该段除车道字面量外零差异） |
+> | `DEEPAI_LANE_HEADERS` | `Theos:"8"` | **`Theos:"9"`**（`Instance` 仍是每进程 `randomBytes(16).hex`，6 个头字面量逐条相同） |
+> | 请求体构造器（顶层 `@earendil-works/pi-ai`） | `f0dd1d008d6c926d` / 65,294 B | **指纹与体积完全相同**；嵌套 `dsh-llm-pi-ai` 副本 64,433 B（只内联 reasoning 辅助函数，字段集合不变） |
+> | 原生 helper `t3-resource-monitor.exe` | sha256 `6c3ec81a…` | **`af2940d4…`**（`--attest` 一问一答形态未变） |
+>
+> 线上实测（2026-12-06）：上午 `/theos` 的 `lane_version` 抬到 `9`、开放 8 / 9 过渡窗口；
+> **15:45（0.3.58 发布后）收紧为仅 9 通过** —— 车道 7 / 8 / 10 的 `/deepai_code/models` 与 `/deepai_code/theos`
+> 均返 `426 lane_version_unsupported`，车道 9 的 `/chat/completions` 200。模型目录仍 **31 条**
+> （11 免费 / 20 付费，默认 `glm-5.3-flash`），逐 ID 与 0.3.57 零差异。
+> 2026-12-08 复验：本机装好的 0.3.58 `binCli` 内 `DEEPAI_LANE_HEADERS = { "X-DeepAI-Code-Theos": "9", … }`、
+> 6 个 `X-DeepAI-Code-*` 头字面量齐全、顶层构造器指纹仍是 `f0dd1d008d6c926d`；生产 `/healthz`
+> `lane=9 / lane_compiled=9 / lane_upstream=9 / lane_drift=0`、`ready=12`、`models=31`。
+>
 > **2026-12-05 复核到 0.3.57（`releaseDate` 2026-12-04T21:51:55Z）：客户端发出的请求逐字节不变（`binCli` 只有 chunk 名 / Sentry debugId / sourceMappingURL 三处变了）；上游 `/theos` 与 `/models` 的响应形状也未变，只有模型目录新增 3 条。**
 > 官方 `latest.yml`：x64 `sha512` = `iiKOoRVk…`（604,299,520 B）、arm64 `sha512` = `E5uKEwmK…`（582,719,568 B），
 > 下载包 sha512 与 `latest.yml` 逐字节一致。`app.asar` 的 `package.json` 为 0.3.57（`t3codeCommitHash: d102cc93bf4d`）。
