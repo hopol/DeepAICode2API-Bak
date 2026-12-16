@@ -14,6 +14,12 @@
 
 | 版本 | 条目 | 一句话 |
 | --- | --- | --- |
+| v0.3.10 | 132 | 客户端 **0.3.60** 同步：白盒复核（0.3.59 → 0.3.60 双包 diff）唯一协议变更是车道 **9 → 10**（`Theos:"10"`）+ `AppVersion`；`LaneVersion` 10 / `AppVersion` 0.3.60 已跟，上游实测 9 / 10 放行、11 返 426；模型目录 33 条四列零漂移（`models-diff.py` 改读 `catalog_context_window`） |
+| v0.3.9 | 131 | issue #16 排查与收口：线上 `/v1/messages` + `deepseek-v4.1-flash` 单会话 31 分钟涨到 104 → 1313 条消息 / 1.66 MB 才被上游 400（context window），期间 502 unexpected EOF / 408 time limit 被客户端原样重试 —— 根因是上游 ~196 KB 静默砍头（issue #7）叠加 `/v1/models` 仍声明 320k + `body_cap_mode=warn` 透传。改用统一可用上限 40000 下发（`context_window` 即可用值，上游标称另放 `catalog_context_window`）、`body_cap_mode` 默认 `reject`（400 文案带压缩提示） |
+| 未发版（v0.3.7 之后） | 130 | 例行扫描：客户端仍 0.3.59（零漂移）；模型目录 32 → **33**（新增 `qwen-4-35b-a3b` / `deepseek-v4.1-flash-1214` / `gpt-6.3-astra`，下线 `qwen-3.8-flash` / `gpt-6.2-astra`）并刷新 docs/models.md；线上 v0.3.7 健康，观测到 `lane_upstream=10`（只观测不抬车道）；geonode 公开代理列表 500 条实测 0 条可达，不接入出口池 |
+| v0.3.2–v0.3.7 | 129 | Altare 迁移验证：Go 机器上跑同一份二进制 + 同一份 mihomo 配置 + 线上加密状态，17 次请求全 200、出口 IP 与 liziai 逐条相同 → 上游只认出口信誉；据此把 mihomo 打进镜像（`/data/mihomo/config.yaml` 存在才启动）供 Altare Docker App 用；同日切为生产（liziai 清数据），发布收成 `scripts/deploy-altare.sh` |
+| 未发版（v0.3.0 之后） | 128 | 全池被判 VPN 的数据面中断（17:58 起全量 401，`/healthz` 仍 ready=12）：实测只有 `cl` 住宅对端干净、且只有一个对端 IP；`pool-heal.py` 新建候选改为 `cl` 优先（原先按时间取模轮转，20 次撞不到几次）；canary 不再把「出口预检未落地→退直连」的 DNS 污染超时当上游结论；仓库补上线上手改的 `foreign()`（`glados-*` client 保护）。现场换池 + reassign 后真调 200、canary `recovered=true`。同日跑全量国别筛选（58 国）：干净 5 国（cl/tw/dz/mx/co）、not_available 38 国、8 国无隧道；`check_in_refused` 是账号级节流而非出口判死。据此增补到 3 条出口（4/4/4） |
+| v0.3.0 | 127 | 例行扫描无漂移（客户端仍 0.3.59 / 车道 9 / 目录 32 条零差异、真调 200）；补**上游端到端自检 canary**（15 min 免费模型最小请求，`/healthz` 出 `canary_*`）、`/healthz` 与概览共用 `statusPayload()`、`encrypted` 改看磁盘真实状态；新增 `drift-check.sh` + `models-diff.py` + 每周 CI、`pool-heal.py --selfcheck`；文档去重（models.md 删累积复核段、split-plan 固化决策、lessons §7 黑盒测试规则） |
 | 未发版（v0.2.9 之后，脚本侧） | 126 | 线上出口池更新：VPN 被拒的出口原先落进「非出口错误 → 不动」（文案里没有 `not_available` 错误码），5 个号实际已不可用；`find_dead()` 改按文案识别，且只在有别的活出口（或池子就 1 条）时才按死出口替换，全池被拒仍不动。现场 rotate 同 /24 无效 → 挪号 + 摘出口，修好后增补一条新出口，池 3 条 / 12 号 4-4-4，真调 200 |
 | v0.2.9 | 125 | 客户端 **0.3.59** 例行同步：`latest.yml` 12-10 04:56Z 发布，白盒复核 `DEEPAI_LANE_HEADERS` 仍是 `Theos:"9"`，6 个头 / 端点 / 心跳 / 机器指纹 / Proof 输入 / 两个 `openai-completions` 副本全部逐字节相同 → 协议面零变更，只跟 `AppVersion`；模型目录仍 32 条逐字段零差异。客户端侧新增（不用跟）：可选目录字段 `compaction`、每模型思考档位表、`deepseek-v4.1-flash-fast` 回喂 reasoning、`/web_search` 托管扩展移除 |
 | v0.2.7 / v0.2.8 | 124 | 模型目录 31 → **32**（11 免费 / 21 付费）：免费 `mimo-2.6-flash` 重新上线、`mimo-2.6-pro` 转付费 1 Theos、`muse-ember` 改名 `Muse Ember 1.1` 且标称上下文抬到 1,048,576（实测仍 320k）；客户端仍 0.3.58、车道 9 实测仍通，协议面零变更。同轮两个线上 bug：① `pool-heal.py` 只在判出死出口时才增补，线上池子因此从 3 条掉到 1 条；② 目录刷新 / 车道探测走直连（`s.Up` 而非 `s.clientFor`），撞 DNS 污染后线上目录永久停在旧值（v0.2.8） |
@@ -79,6 +85,8 @@
 
 #### 条目 115–144 → [`docs/changes/entries-115-144.md`](changes/entries-115-144.md)
 
+- 132 2026-12-16 客户端 0.3.60 同步：车道 9 → 10（白盒复核双包 diff，`LaneVersion` 10 / `AppVersion` 0.3.60，目录 33 条零漂移）（v0.3.10）
+- 130 2026-12-15 例行扫描（客户端 0.3.59 零漂移 / 目录 32→33 / lane_upstream 10 观测 / geonode 代理列表实测 0/500 不可用）
 - 123 2026-12-08 出口池定时自愈（`scripts/pool-heal.py` + 30 分钟 timer，判死走网关路径）+ 0.3.58 本机升级与 recon 补块（无协议变更）
 - 126 2026-12-10 线上出口池更新 + `find_dead()` 认 VPN 文案（脚本侧，v0.2.9 之后）
 - 125 2026-12-10 客户端 0.3.59 同步（白盒复核协议面零变更，车道仍 9，模型目录仍 32 条零差异）（v0.2.9）

@@ -42,6 +42,13 @@ COUNTRIES = [
     "tr", "ua", "kz", "jp", "kr", "sg", "my", "au", "nz", "us", "ca", "gb", "de", "fr",
     "es", "it", "ch",
 ]
+FOREIGN_PREFIXES = ("glados",)  # 别的任务（GLaDOS 签到出口）的 client，不归本池管，任何清理路径都不许删
+
+
+def foreign(desc):
+    return (desc or "").strip().lower().startswith(FOREIGN_PREFIXES)
+
+
 EXIT_ERRORS = (
     "not_available", "no-body", "timeout", "timed out", "connection reset",
     "context deadline", "dial tcp", "parse-fail", "EOF",
@@ -190,7 +197,9 @@ def create_exit(avoid=None):
     """新建一条共享隧道并预筛；返回 (url, client_id) 或 None。
     avoid 里是池子已在用的出口 IP（空串表示这次取不到，不参与比较）。"""
     for i in range(CREATE_TRIES):
-        cc = COUNTRIES[(int(time.time()) + i * 7) % len(COUNTRIES)]
+        # 从 COUNTRIES[0] 开始取（cl 在首位）：2026-12-13 实测只有 cl 住宅对端干净，
+        # us / gb 等一律 not_available；原先按时间取模轮转，20 次里撞不到几次 cl。
+        cc = COUNTRIES[i % len(COUNTRIES)]
         r = ur_api(
             "/network/auth-client",
             {
@@ -262,7 +271,7 @@ def try_replace(url, ids):
             write_pool(kept)
             for aid in ids[1:]:
                 admin("/admin/api/accounts", {"action": "assign-proxy", "id": aid, "reassign": True})
-            dead_clients = [c[0] for c in ur_clients() if ekey(c[2]) == ekey(url)]
+            dead_clients = [c[0] for c in ur_clients() if ekey(c[2]) == ekey(url) and not foreign(c[1])]
             if dead_clients:
                 ur_api("/network/remove-clients", {"client_ids": dead_clients})
             log("    换新出口", new_url.split(".")[0][-8:], "→ 迁移", len(ids), "个号")
@@ -367,14 +376,31 @@ def drop_lock():
 
 
 def prune_orphans(pool):
-    """UR 账号侧只留池子里的出口（计划上限是按 active proxy 算的，留垃圾会挡住增补）。"""
+    """UR 账号侧只留池子里的出口（计划上限是按 active proxy 算的，留垃圾会挡住增补）。
+    例外：description 命中 FOREIGN_PREFIXES 的 client 属于其它消费方，不删。"""
     if not pool:
         return
     keep = {ekey(u) for u in pool}
-    orphans = [c[0] for c in ur_clients() if ekey(c[2]) not in keep]
+    orphans = [c[0] for c in ur_clients() if ekey(c[2]) not in keep and not foreign(c[1])]
     if orphans:
         ur_api("/network/remove-clients", {"client_ids": orphans})
         log("  清掉池外 UR client", len(orphans))
+
+
+def is_vpn_error(msg):
+    """上游按出口判 VPN 时的文案（没有错误码，只能认字符串）。"""
+    return "not available with a VPN" in msg
+
+
+def vpn_to_replace(vpn, alive, pool_size):
+    """决定 VPN 被拒的出口要不要替换。
+
+    全池同时被判 VPN 多半是账号级封禁，rotate / 换出口都是白花时间；只有至少
+    一条别的出口活着（或池子里就这一条，不换就彻底没服务）才当死出口处理。
+    """
+    if vpn and (alive or pool_size == 1):
+        return list(vpn)
+    return []
 
 
 def find_dead(pool, by_exit):
@@ -392,9 +418,9 @@ def find_dead(pool, by_exit):
             log("  活", url.split(".")[0][-8:])
             alive += 1
             continue
-        # VPN 拒结是出口级的（2026-12-10 实测：同一条出口上两个号都回这句，
+                # VPN 拒结是出口级的（2026-12-10 实测：同一条出口上两个号都回这句，
         # 别的出口上的号 200）；但它拿不到错误码，只能按文案认。
-        if all("not available with a VPN" in e for e in fails):
+        if all(is_vpn_error(e) for e in fails):
             vpn.append(url)
             log("  VPN 被拒（待定）", url.split(".")[0][-8:])
             continue
@@ -415,17 +441,39 @@ def find_dead(pool, by_exit):
     # 全池同时被判 VPN 多半是账号级封禁，此时 rotate / 换出口都是白花时间，
     # 所以只有至少一条别的出口活着（或池子里就这一条，不换就彻底没服务）时，
     # 才把 VPN 被拒的出口当死出口替换。
-    if vpn and (alive or len(pool) == 1):
-        for url in vpn:
-            log("  VPN 被拒→按死出口替换", url.split(".")[0][-8:])
-            dead.append(url)
-    elif vpn:
+    if vpn and not vpn_to_replace(vpn, alive, len(pool)):
         for url in vpn:
             log("  全池都被判 VPN，本轮不动", url.split(".")[0][-8:])
+    for url in vpn_to_replace(vpn, alive, len(pool)):
+        log("  VPN 被拒→按死出口替换", url.split(".")[0][-8:])
+        dead.append(url)
     return dead
 
 
+def selfcheck():
+    """纯逻辑自检（不联网）：CI 每次跑，防的是「改出口策略时静默写错一条分支」。"""
+    a, b = "http://u:p@host-a:7119", "http://u:p@host-b:7119"
+    assert ekey(a) == ekey(a)
+    assert ekey(a) != ekey(b)
+    # 同一个出口的不同 scheme / 大小写必须归一（同 IP 被当新出口是 12-09 的真 bug）
+    assert ekey("HTTPS://u:p@Host-A:7119") == ekey(a), ekey("HTTPS://u:p@Host-A:7119")
+
+    msg = "DeepAI is not available with a VPN"  # 线上原句：带空格、无错误码
+    assert is_vpn_error(msg)
+    assert not is_vpn_error("auth_required")
+    assert not is_vpn_error("not_available")
+
+    assert vpn_to_replace([a], alive=0, pool_size=1) == [a]
+    assert vpn_to_replace([a], alive=1, pool_size=3) == [a]
+    assert vpn_to_replace([a, b], alive=0, pool_size=2) == []
+    assert vpn_to_replace([], alive=2, pool_size=2) == []
+    print("pool-heal selfcheck OK")
+
+
 def main():
+    if "--selfcheck" in sys.argv:
+        selfcheck()
+        return 0
     if not create_lock():
         log("上一轮还在跑，跳过")
         return 0
@@ -452,7 +500,7 @@ def main():
                 if not ids:
                     # 无主死出口：直接从池里摘掉并删 UR client
                     write_pool([u for u in read_pool() if ekey(u) != ekey(url)])
-                    orphan = [c[0] for c in ur_clients() if ekey(c[2]) == ekey(url)]
+                    orphan = [c[0] for c in ur_clients() if ekey(c[2]) == ekey(url) and not foreign(c[1])]
                     if orphan:
                         ur_api("/network/remove-clients", {"client_ids": orphan})
                     log("    已清理无主出口")

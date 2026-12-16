@@ -38,35 +38,28 @@
   - **暂存上限**：默认 TTL 24 小时、每个进程最多 500 轮，可用环境变量调整：
     - `DEEPAI2API_HISTORY_TTL_HOURS`（默认 `24`）
     - `DEEPAI2API_HISTORY_MAX_ENTRIES`（默认 `500`）
-  - **有效上下文上限（按模型实测值，避免上游静默丢历史）**：2026-11-20 把 11 个
-    免费模型全部实测（纯透传 + 唯一随机 ASCII 阶梯，附多轮对照），有效窗口按模型查表：
-    - **9 个免费模型**：`glm-5.3-flash`、`deepseek-v4.1-flash`、`qwen-3.8-flash`、
-      `minimax-m3.1-flash`、`muse-ember`（2026-12-09 标称抬到 1,048,576，实测仍 320k）、
-      `gpt-6-luna`、`mimo-2.6-pro`（2026-12-09 转付费，表项保留）、`deepai-cyber`、
-      `ergo-1.0`（现已转付费，表项保留）→ **320,000**（等于标称值，不再人为砍到 120k）。
-    - **`glyph-cluster` → 256,000**（260k 完整，320k 被上游硬拒绝 400，目录标 256k 一致）。
-    - **`mimo-2.6-flash` → 140,000**（140k 完整，170k 起上游「静默截断」：
-      `prompt_tokens` 掉到 5,296 ≈ 3%；上限落在 140k–170k，保守取 140k。该模型 2026-12-04 下线、
-      2026-12-09 重新上线，表项继续生效）。
-    - `claude-haiku-5-5` 标称 95,000，按通用规则取 `min(标称值, 320,000)`。
-    - 未知 / 付费模型 → `min(标称值, 320,000)`，不再一律硬压 120k。
-    - **请求体字节闸门（2026-11-22，issue #7）**：上游真正的悬崖是**请求体约 196 KB**，
-      不是 token 数 —— 第三方网关交叉实测：195,809 B 完整读入，196,811 B 起上游静默丢掉开头
-      （system / 最初几轮），`usage.prompt_tokens` 钉在 ~40k。目录标称 320k 在纯英文下
-      （~4.2 B/token）要 ~512 KB 才会被本包的 token 估算触发，拦不住，所以重放另加一道
-      `DEEPAI2API_CONTEXT_BODY_BYTES`（默认 `196608`，`0`/负数关闭）：超限时同样走上面两条
-      路径（`truncation:auto` 裁剪或 400 明确报错）。
-    - `/v1/models` 的 `deepai` 元信息因此新增 **`effective_context_window`**（按模型实测上限）与
-      **`context_body_bytes`**（字节闸门的值）；`context_window` 仍是上游标称值，不篡改，
-      方便客户端 / 脚本自行取用真实上限。
-    - 网关重放时若超过各模型的有效窗口，先由网关裁剪并在 input 留下
-      「中间历史已省略」标记，也不让上游偷偷砍历史。
+  - **有效上下文上限（40000 tokens，与字节闸门对齐）**：上游目录统一标称 320,000，
+    但 2026-11-22 issue #7 实测：请求体约 196 KB（196,608 B）起上游静默丢掉开头的
+    system / 最初几轮（纯英文约 40k tokens，西里尔文约 69k，判据是字节不是 token）；
+    2026-12-15 issue #16 生产日志印证：客户端照 320k 组历史 → 头被砍 → Agent 反复重跑
+    同一批 Shell，直到 ~1.6 MB 才被上游 400。旧「2026-11-20 实测 9 个免费模型 320k」
+    只探尾部、测不出砍头，已废弃。
+    - 所有模型的可用上限统一按 `min(标称值, 40000)` 计算；`/v1/models` 的
+      `deepai.context_window` **现在就是该可用值**（上游原值另放 `catalog_context_window`，
+      `effective_context_window` 保留为同值别名），并附 `context_body_bytes`（默认 196608）。
+    - **请求体字节闸门**：`DEEPAI2API_CONTEXT_BODY_BYTES`（默认 `196608`，`0`/负数关闭）。
+      `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 全部生效，默认处置
+      `body_cap_mode=reject`：超限直接回 400 `invalid_request_error`（带字节数 / 上限 /
+      压缩提示），不再把已知会被截断的请求送上游。控制台仍可改回 `warn`（只记
+      `body_near_cap` + WARN，阈值 90%）。
+    - 网关重放时若超过有效窗口，先由网关裁剪并在 input 留下「中间历史已省略」标记，
+      也不让上游偷偷砍历史。
     - **环境变量覆写**（排查 / 临时调整用）：
       - `DEEPAI2API_EFFECTIVE_CONTEXT_WINDOW`：全局覆写（旧行为保留）。如 `64000`；
         设 `0`/负数关闭上限。优先级最高。
       - `DEEPAI2API_CONTEXT_WINDOWS`：按模型 JSON 覆写，例如
-        `{"mimo-2.6-flash":140000,"glm-5.3-flash":320000}`（值 `0`/负数 = 该模型不设上限，
-        JSON 格式错误则忽略）。优先级低于全局覆写、高于内置实测表。
+        `{"glm-5.3-flash":320000}`（值 `0`/负数 = 该模型不设上限，
+        JSON 格式错误则忽略）。优先级低于全局覆写、高于内置 40000 上限。
     - 单发探测（不链式）实测：唯一随机 ASCII 160,000 bytes → 上游
       `input_tokens=100,761`（比值约 1.59 tokens/byte）；重复填充会被前缀缓存，
       `input_tokens` 不可作为窗口判断依据。
@@ -98,9 +91,9 @@
 链式续接时该条数会随轮次增长，说明历史确实被重放。
 
 2026-11-22 起同一行日志还带 **`body_bytes`**（实际发往上游的请求体字节数）与
-**`body_near_cap`**（达到 `DEEPAI2API_CONTEXT_BODY_BYTES` 的 90% 时置 `true`，
-只在日志里提示、不阻断）。`messages` 正常增长但模型仍失忆时，先看 `body_bytes`：
-超过约 196 KB 就是上游静默砍头（issue #7），而不是网关丢历史。
+**`body_near_cap`**（达到 `DEEPAI2API_CONTEXT_BODY_BYTES` 的 90% 时置 `true`）。
+默认 `body_cap_mode=reject` 会在超限时直接回 400（见上）。`messages` 正常增长但模型仍
+失忆时，先看 `body_bytes`：超过约 196 KB 就是上游静默砍头（issue #7），而不是网关丢历史。
 
 Claude Code 只需：
 
@@ -153,13 +146,29 @@ curl -s -H "X-Admin-Password: $DEEPAI2API_ADMIN_PASSWORD"      'http://127.0.0.1
 | --- | --- |
 | `/` | 内嵌单页控制台（无外部依赖） |
 | `/ping` | `pong` |
-| `/health` | 账号 / 模型 / 机器指纹摘要；`ready` / `degraded` / `blocked` 三个计数（口径见 [pool.md](pool.md) §6.4 末段） |
+| `/health` | 账号 / 模型 / 机器指纹摘要；`ready` / `degraded` / `blocked` 三个计数（口径见 [pool.md](pool.md) §6.4 末段）；`encrypted` = 磁盘上已密文、`master_key_set` = 已配主密钥（两者都 false 就是「上游 Key 明文落盘」）；`canary_*` 见下 |
 | `/metrics` | Prometheus 文本格式指标（与 `/admin/api/*` 同级鉴权）：请求量/状态码分类、**分端点延迟直方图**、**签到耗时/阻塞/超时**、**上游错误码分布**、**形状兜底次数**、在途请求、号池分布、goroutine/堆 |
 | `/admin/api/version` | 当前版本 + 最新 release 比对（服务端代查 GitHub，缓存 6h；离线时只回当前版本，不影响控制台） |
 | `/admin/api/*` | 账号、密钥、日志、统计、设置、配额、登录 |
 
 > 每个响应都会回写 `X-Request-Id`（合法的传入值原样回显），访问日志是一行一条
 > JSON（`event=access` 带 `request_id` / `status` / `ms` / `bytes`），可直接 `jq` 过滤。
+
+#### `/healthz` 的上游自检字段（canary）
+
+网关每 15 分钟借号池发一次**免费模型**的最小请求（`max_tokens:8`、非流式），走与真实
+请求完全相同的路径（选号 → 签到 → 出口 → 车道 → 协议），用来提前发现车道收紧（426）、
+请求体形状变更（400）、全池被按出口判 VPN、上游协议改动——这些以前只能等用户报错。
+
+| 字段 | 含义 |
+| --- | --- |
+| `canary_ok` | 最近一次自检是否走通整条链路 |
+| `canary_age_sec` | 距今秒数；`0` = 启动后还没跑过（首轮延后 45s） |
+| `canary_model` | 本次用的免费模型（默认 `glm-5.3-flash`） |
+| `canary_error` | 失败原因；`skipped: …` 表示本次不计结论（池忙 / 没账号 / **出口预检未通过走了直连**——
+直连撞 DNS 污染必超时，那不是上游结论），结论保留上一次 |
+
+没有可用账号或全池并发满时跳过（不刷新结论），不消耗 Theos。
 
 ---
 

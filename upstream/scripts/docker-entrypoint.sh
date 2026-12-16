@@ -15,6 +15,59 @@ set -e
 
 echo "[entrypoint] uid=$(id -u) user=$(id -un) home=${HOME:-?}"
 
+# 平台的文件 API 与容器的持久卷 /data 不是同一块存储（实测：files put 写的文件在容器里看不见，
+# files ls 也看不到容器自己写的状态文件），所以首启的状态与出口配置用环境变量播种：
+#   DEEPAI2API_SEED_STATE_B64  gzip+base64 的状态文件（仅 /data 缺状态文件时写入）
+#   MIHOMO_CONFIG_B64          gzip+base64 的 mihomo config（仅 /data/mihomo 缺配置时写入）
+# 两者都只做一次（成功后落 .seed-*-done 标记）；之后状态就活在 /data 里，不再覆盖。
+# 用标记而不是「文件不存在才写」：首次启动往往已经由空库写过一份状态，
+# 那时播种会被跳过，反而要人工删文件。
+if [ ! -f /data/.seed-state-done ] && [ -n "${DEEPAI2API_SEED_STATE_B64:-}" ]; then
+	printf '%s' "$DEEPAI2API_SEED_STATE_B64" | base64 -d | gunzip > /data/deepaicode2api-data.json \
+		&& touch /data/.seed-state-done \
+		&& echo "[seed] state written from DEEPAI2API_SEED_STATE_B64"
+fi
+if [ ! -f /data/.seed-mihomo-done ] && [ -n "${MIHOMO_CONFIG_B64:-}" ]; then
+	mkdir -p /data/mihomo
+	printf '%s' "$MIHOMO_CONFIG_B64" | base64 -d | gunzip > /data/mihomo/config.yaml \
+		&& touch /data/.seed-mihomo-done \
+		&& echo "[seed] mihomo config written from MIHOMO_CONFIG_B64"
+fi
+
+# 住宅出口：/data/mihomo/config.yaml 存在就拉一份 mihomo，池文件里的
+# http://127.0.0.1:1796x 才有落地。没传配置时整段跳过，行为与旧镜像一致。
+# 用循环兜住崩溃：mihomo 死了网关照旧能跑，但会退回直连被上游判 VPN，
+# 与其等症状出现，不如 5 秒后自己拉起来。
+if [ -f /data/mihomo/config.yaml ]; then
+	mkdir -p /data/mihomo
+	(
+		while :; do
+			mihomo -d /data/mihomo -f /data/mihomo/config.yaml >>/data/mihomo.log 2>&1 || true
+			echo "[mihomo] exited, restarting in 5s" >>/data/mihomo.log
+			sleep 5
+		done
+	) &
+	echo "[mihomo] started (config=/data/mihomo/config.yaml)"
+	# 等 PROXY_POOL 里每个 127.0.0.1:PORT 真的在听（首次要下订阅，实测 6–45s）。
+	# 不等的话网关首轮出口预检会失败、退直连，被上游判 VPN 后把号标成 error
+	# （2026-12-14 实测 11/12 个号被标）。用 /proc/net/tcp 而不是 nc -z：
+	# Alpine 的 busybox 不一定带 -z。
+	for p in $(printf '%s' "${PROXY_POOL:-}" | tr ',; ' '\n\n\n' |
+		sed -n 's#.*127\.0\.0\.1:\([0-9]*\).*#\1#p'); do
+		hex=$(printf '%04X' "$p")
+		i=0
+		while [ "$i" -lt 60 ]; do
+			grep -q ":$hex 00000000:0000 0A" /proc/net/tcp 2>/dev/null && break
+			i=$((i + 1))
+			sleep 1
+		done
+		echo "[mihomo] port $p ready after ${i}s"
+	done
+	# 等完再把 mihomo 自己的日志摊到 stdout：平台的 files API 读不到 /data，
+	# 出口不生效时只能靠这几行判断是订阅没下来还是节点被拒。
+	tail -n 20 /data/mihomo.log 2>/dev/null | sed 's/^/[mihomo] /' || true
+fi
+
 if [ -n "${TS_AUTHKEY:-}" ]; then
 	TS_SOCK=/tmp/tailscaled.sock
 	TS_STATE_DIR=/data/tailscale

@@ -446,3 +446,250 @@ x64 `sha512` = `CohFURP…`（834,212,144 B）、arm64 = `qthW7DP…`（804,877,
 **验证**：脚本逻辑用 6 条断言自检（单出口被判 VPN 要换 / 全池被判 VPN 不动 / 有活出口时判死 /
 非出口错误不动 / 混合错误仍不动 / 全活无死出口）；线上副本已同步（`/root/pool_heal.py`），
 timer 下一轮 20:35 起按新规则跑。
+
+## 127. 2026-12-12 例行扫描无漂移 + 上游自检 canary 与漂移检查自动化（v0.3.0）
+
+**触发**：例行扫描客户端版本 / 协议面 / 模型目录，并要求按「架构 / 文档 / 耦合」三个面
+给出升级方案。先量后改：这一轮**没有**任何协议或模型改动。
+
+**扫描结论（实测）**：
+
+- 客户端 `latest.yml` 仍是 **0.3.59**（`releaseDate` 2026-12-10T04:56Z，本轮无新包），
+  `AppVersion` 一致 → 无需同步；
+- 线上 `/healthz`：`lane=9 / lane_compiled=9 / lane_upstream=9 / lane_drift=0`，
+  `ready=12 / degraded=0 / blocked=0 / models=32`，v0.2.9（= 仓库 HEAD）；
+- 线上 `/v1/models` **32 条（11 免费 / 21 付费）**，与 `docs/models.md` 表格四列
+  （ctx / maxTokens / Theos）逐条零差异；`compaction` 上游仍未下发；
+- 真调：OpenAI 非流式 200 / 7.37s（32 max_tokens 里 34 个 reasoning token，属模型行为）、
+  Anthropic SSE 200 / TTFT 1.70s。
+
+**改动**：
+
+1. **上游端到端自检（`internal/server/canary.go`）**：每 15 分钟借号池发一次免费模型的
+   最小请求（`max_tokens:8`、非流式），走真实链路（选号 → 签到 → 出口 → 车道 → 协议）；
+   结论进 `/healthz` 的 `canary_ok` / `canary_age_sec` / `canary_model` / `canary_error`。
+   池忙（429）跳过而不刷新结论，避免高峰期假失败；日志只在首轮、失败与恢复时留痕。
+   为什么值得做：车道收紧（426）、形状变更（400）、全池被判 VPN、协议改动这四类事件，
+   此前只能等用户报错或人工例行扫描（126 条 changes 里十几次都是这个动作）。
+2. **`statusPayload()` 收口**：`/healthz` 与 `/admin/api/overview` 以前各拼一份 map，
+   加字段要改两处；现在共用一份，两边字段名与值必然一致（回归用例钉住）。
+3. **加密状态可见**：`/health` 增 `encrypted`（磁盘上已密文）与 `master_key_set`（已配主密钥）；
+   overview 的 `encrypted` 从 `MasterKeySet()` 改为 `Encrypted()` —— 旧口径在「配了主密钥但
+   还没 Save」时谎报已加密。
+4. **漂移检查自动化**：`scripts/drift-check.sh`（`latest.yml` vs `AppVersion`；`/v1/models`
+   vs `docs/models.md`）+ `scripts/models-diff.py`，`.github/workflows/drift.yml` 每周跑一次，
+   发布前手动跑；`scripts/pool-heal.py` 增 `--selfcheck`（纯逻辑断言：VPN 判据 / 全池不动 /
+   同出口 IP 归一），`scripts/lint.sh` 增 `py_compile` 与自检。
+5. **文档去重与纠偏**：`docs/models.md` 删掉累积的 4 段「本轮复核」（历史留在 changes），
+   修两处指向不存在的「有效上下文上限」锚点；`server-split-plan.md` 把「停止 PR-5」写成
+   **决策 + 后续边界规则**；`README` 测试数 695/22.4k → 705/22.8k、英文版 684/20.7k/12 包
+   → 705/22.8k/22 包；`performance.md` / `optimization-plan-r2.md` 加「历史文档，注册链路已移除」
+   横幅；`lessons.md` 增 §7（结构边界与「新测试黑盒优先」规则）。
+6. **仓库卫生**：`scripts/__pycache__/*.pyc` 出库并加入 `.gitignore`。
+
+**验证**：`go test ./...` 全绿（705 个顶层用例）、`gofmt` / `go vet` 干净、覆盖率门禁
+22 包全过（`internal/server` 79.6%）、`pool-heal.py --selfcheck` 通过、
+`drift-check.sh` 对线上实测输出「客户端版本一致 0.3.59 / 目录一致 32 条」。
+
+**部署（2026-12-12）**：v0.3.0 发布（5 平台二进制 + checksums + release notes，GHCR 同名镜像）
+并部署到 liziai —— sha256 双侧一致、健康门禁通过、回滚点 `deepaicode2api.rollback-v0.2.9`，
+GHCR 只留 v0.2.9 / v0.3.0。部署后首轮 canary `canary_ok=true`（`glm-5.3-flash`，44s），
+`lane_upstream` 在首次 `/theos` 后自动回填为 9 —— 也验证了「重启后车道靠观测恢复」这条路径。
+
+**未做**：生产状态文件加密 —— 已核实 `/etc/deepaicode2api.env` 里没有 `MASTER_KEY`、
+`/healthz` 的 `encrypted=false`，即 12 个上游 Key 仍明文落盘（0600）。开启要「停服务 →
+备份 → `-seal -yes`」，主密钥丢失即号池不可恢复，属于需要单独确认的运维动作。
+付费模型真调（扣 Theos）同样未做。
+
+## 128. 2026-12-13 全池被判 VPN 的数据面中断：出口池 cl 优先 + canary 不再把直连失败当上游结论（v0.3.0 之后）
+
+**现象**（2026-12-13 17:58 起）：`/v1/chat/completions` 全量 `401 not_available`
+（`DeepAI is not available with a VPN`），最后一次成功 200 是 17:53；`/healthz`
+仍是 `ready=12 / degraded=0 / lane_upstream=9`，只有 `canary_ok=false` 报出了真相。
+另一条被忽略的信号：canary 从 v0.3.0 上线起**三天 0 次通过**，而同期真实请求一直 200
+（12-12 单日 409 次 200）。
+
+**三层根因**：
+
+1. **出口侧**：`/etc/deepaicode2api.pool.txt` 只剩 2 条 `deepai-heal-ar` / `-il`（AR / IL），
+   12 个号全绑在它们上，两条都被上游按出口 IP 判 VPN。pool-heal 18:05 / 18:35 两轮
+   按 126 条的口径正确判断「全池都被判 VPN → 本轮不动」，18:39 增补又失败。
+2. **增补策略**：`create_exit()` 的国别是 `COUNTRIES[(time()+i*7) % 58]` 轮转，20 次采样
+   撞不到几次 `cl`。手工实测同一时刻新建：`cl` 的 `/theos` 直接回余额（干净），
+   `us` / `gb` 立刻 `not_available` —— 供给没耗尽（账号 pro，建 client 正常），
+   是选国别的命中率问题。另实测 `cl` 只有一个住宅对端 IP（新建 10 条全是
+   `152.231.78.133`，`rotate-exit` 三次也不变），所以池子最多只能有 1 条干净出口。
+3. **自检口径**：出口预检未落地时请求会退直连，本机直连撞 DNS 污染必然 `dial tcp … timeout`；
+   canary 把这种失败记成「上游自检失败」，于是天天报假失败，真正该报警时反而没人信。
+
+**改动**：
+
+1. `scripts/pool-heal.py`：`create_exit()` 的国别从 `COUNTRIES[i % len(COUNTRIES)]` 取，
+   `cl` 在首位 → 每次先试 cl（一行，注释写明实测依据）。
+2. `internal/server/canary.go`：失败分支里若「选中的号绑了出口但预检未通过」，
+   记 `noteCanarySkip`（`skipped: 出口预检未通过，本次走直连，不计结论`）而不刷新结论；
+   回归用例 `TestCanarySkipsWhenExitUnprobed` 用「直连指向无人监听端口 + 绑一个未预检出口」钉住。
+3. **仓库补齐线上手改**：`/root/pool_heal.py` 有一处只存在于生产的 `FOREIGN_PREFIXES` /
+   `foreign()` 保护（`glados-*` client 属于别的任务，任何清理路径都不许删）。仓库版本
+   没有它，下次照文档「把仓库脚本拷到线上」就会删掉别人的 client —— 已按生产实现补进
+   `scripts/pool-heal.py`（三条清理路径全部加 `not foreign(...)`）。
+
+**止血（线上，未重启服务）**：建 1 条 `cl` client → `/theos` 预筛 → 原子写池文件
+（mtime 热重载）→ `assign-proxy reassign` 把 12 个号分到这一条 → 网关 checkin 验号
+`2/3 ok`（第一个号是预检未落地的直连回退，随后恢复）→ 公网真调 3 次 200（2.0–3.4s）。
+19:20 canary `recovered=true`，`/healthz` 回到 `ready=12 / degraded=0 / canary_ok=true`。
+顺手把线上脚本换成仓库版（sha256 双侧一致、`--selfcheck` 通过、旧版留
+`/root/pool_heal.py.bak-20261213`）。
+
+**UR 出口筛选（同日 20:00，58 国别各建 1 条，真实 `/theos` 判活）**：结果不是「只有 cl 干净」——
+干净 5 国（`cl` / `tw` / `dz` / `mx` / `co`，5 个不同出口 IP），`not_available` 38 国，
+**8 国根本没有隧道**（`br` / `pk` / `ke` / `ma` / `tn` / `pl` / `no` / `fr`，取不到出口 IP），
+其余 7 条 `check_in_refused`。两条口径修正：
+
+- `cl` 是「一个对端 IP、`rotate-exit` 换不动」；`tw` / `dz` / `mx` / `co` 的对端**每次新建就换 IP**
+  （实测 `tw` 6 次拿到 6 个不同 IP，`co` 4 个）。所以多出口是能拿到的，只是要按 IP 去重。
+- **`check_in_refused`（`DeepAI models are temporarily unavailable`）是账号级节流，不是出口判死**：
+  同一把 Key 在几分钟内打了 ~95 次 `/theos` 后开始全量返回它，而同期网关用别的号照常 200。
+  因此增补验证不能再用 `pool-heal.curl_ok`（它用同一把 `/root/.sk`），要走网关 `admin checkin`。
+
+按这个结果把池子增补到 3 条（`tw` 202.50.61.88、`dz` 105.97.155.195，`cl` 152.231.78.133），
+12 个号 4/4/4，三个出口逐个过网关 checkin，公网真调 3 次 200。
+筛选明细落 `/root/ur-screen.json`（本机副本 `exports/ur-screen-20261213.json`）。
+
+**未做**：两个负余额号（`f4c3e26c8cc7ab1b` −15.81、`c142913a50f12af3` −0.048）未处理：免费模型不受影响，
+付费模型本来就会被 `requireQuota` 挡掉。筛选 / 增补用的一次性脚本已清理（明细只留
+`/root/ur-screen.json` 与仓库 `exports/ur-screen-20261213.json`，均已 gitignore）：要复用得先把
+「按出口 IP 去重 + 网关验号」固化进 `pool-heal.py` 的增补路径（现在它仍按国别轮转 + `curl_ok` 预筛，
+撞上节流时会整轮白跑）。
+
+## 129. 2026-12-14 迁移验证：Altare 上跑通网关，出口与号池原样不动（v0.3.2）
+
+**背景**：liziai 是唯一的生产 VM，想确认「换成 Altare 的机器能不能直接跑」，而不是先猜。
+
+**做法**：Altare Go 机器（Debian 13 / nl-ams）+ 同容器外跑的 mihomo（teleapi 三条 listener）
++ 线上加密状态文件（同一把 `DEEPAI2API_MASTER_KEY`，指纹 `a826ce52`）→ 隔离变量：
+唯一变化的是入口主机，出口 IP 实测与 liziai 逐条相同（`133.169.3.135` / `173.213.99.167` /
+`9.142.248.154`）。
+
+**结果**：`/healthz` v0.3.1 / ready 12 / degraded 0 / lane 9 / lane_upstream 9 / models 32 /
+canary_ok true（首轮自检通过）；chat + responses 共 6 次、muse-ember 流式 5 次（最长 47s）
+**11 次全 200**，无 401 / 502。结论：上游只认出口信誉，不认 Altare 入口主机。
+
+**落到镜像**（v0.3.2，两人两处改动）：`Dockerfile` 加入 mihomo（`MIHOMO_VERSION` 钉版本，
+只做 gzip 下载不校验 sha256，是已知 shortcut）；`scripts/docker-entrypoint.sh` 在
+`/data/mihomo/config.yaml` 存在时用循环拉起 mihomo（崩了 5 秒自愈），没有配置时整段跳过，
+旧镜像行为不变。这样 Altare Docker App 的数据目录 `/data` 同时装状态文件、出口配置与池文件，
+换 tag 只替换数据目录以外的文件。
+
+**未做 / 已知限制**：Go 机器 12h 上限、无 systemd，只能试跑（文件靠 `altr go save` 成镜像跨命周期，
+没有持久卷）；Workstation 是真 VM（持久盘 + systemd）但伦敦档期不定；Sandboxes 在本账号返 403 未开通；
+Docker App 容器仍是 uid 10001，tailscaled 起不来，所以出口只能走同容器 mihomo 或公网 URL。
+
+**补：真正上 Altare Docker App（v0.3.2 → v0.3.7）**。账号原先 `altr docker create` 报 403，
+是团队没做 App 验证；验证通过后走通，三个坑都在部署中实测到并修掉：
+① 平台的 files API 与容器 `/data` 是两块存储 → 状态与 mihomo 配置改走环境变量播种
+（`DEEPAI2API_SEED_STATE_B64` / `MIHOMO_CONFIG_B64`，gzip+base64 共 29 KB，落 `.seed-*-done` 只种一次）；
+② mihomo 绑定 listener 需要几秒，网关抢跑会把首轮预检判失败、退直连被上游判 VPN，把 11/12 个号标 error
+→ 入口脚本等 `/proc/net/tcp` 里池端口真的 LISTEN 再起网关；③ 池子加了 `17961`（teleapi 美国）那条被判 VPN，
+摘掉只留 `17960` / `17962` 后 `checkin 12/12`、`ready 12 / degraded 0`，chat 与流式 responses 全 200。
+删掉播种变量重启后仍是 12 号 ready —— 证明 `/data` 跨重启持久。
+
+**生产切换（2026-12-14 晚）**：Altare Docker App 设为生产，liziai 侧清数据并停用。
+发布收成一条命令 `sh scripts/deploy-altare.sh vX.Y.Z`（换 tag → 等 live → `/healthz` 版本门禁，
+回滚就是上一个 tag 再跑一遍，`/data` 不动）；`scripts/deploy-vm.sh` 标为已停用，
+交接文件（gitignore）与 `docs/deploy.md` 九·三 同步改写。
+
+## 130. 2026-12-15 例行扫描：目录 32 → 33 条、上游车道观测到 10、线上 v0.3.7 健康；geonode 公开免费代理列表实测不可用
+
+**客户端协议面**：官方 `latest.yml` 仍是 **0.3.59**（`releaseDate` 2026-12-10T04:56:18.833Z，
+两个包 sha512 与条目 125 一致），与 `internal/model/types.go` 的 `AppVersion` 一致 → 零漂移、无需同步。
+
+**模型目录**（线上 `/v1/models`，33 条 / 11 免费 / 22 付费，`default` 仍 `glm-5.3-flash`）：
+- 新增：`qwen-4-35b-a3b`（免费，max_tokens **262,144**）、`deepseek-v4.1-flash-1214`（付费 0.1 Theos）、
+  `gpt-6.3-astra`（付费 40 Theos，`api: openai-responses`，仅 `/v1/responses`）；
+- 下线：`qwen-3.8-flash`、`gpt-6.2-astra`；
+- 已按当前导出刷新 `docs/models.md`（`scripts/models-diff.py` 零漂移）、README / README.en 的启动日志样例、
+  `docs/deploy.md` 的 `/healthz` 期望值。`docs/recon.md` 是带日期的历史快照，未回改；
+- **首个小数 Theos/次 出现**（`deepseek-v4.1-flash-1214` = `0.1`）：网关只透传字符串、免费判定不受影响，
+  但 `scripts/models-diff.py` 的表格正则与 `as_int` 只吃整数（会把它当缺行、写进去后又 ValueError），
+  已改成 `as_num` + 允许小数。
+
+**线上部署**：Altare Docker App `deepaicode2api` 仍 `live`（v0.3.7，digest `3d0fa4df…`），
+`/healthz`：`ready=12 degraded=0 blocked=0 encrypted=true canary_ok=true models=33`，
+唯一新信号是 `lane_upstream=10` / `lane=9` / `lane_drift=1` —— 上游 `/theos` 已回报车道 10
+（客户端 0.3.59 仍发 9、上游仍放行，canary 与真实请求都正常），按既有口径只观测不自动抬车道，
+等带车道 10 的客户端发布后白盒复核再跟。
+
+**geonode 公开代理列表（500 条）评估：不接入线上出口池**：
+- 结构上就不是「住宅池」：`elite` 311 条里大量是 Oracle / OVH / Contabo / Hetzner / Vultr 等托管 ASN
+  （78 条明确托管商），上游对这类出口的历史表现就是 `401 not_available`（判 VPN）；另有 185 条 `transparent`、79 条 `socks4`（网关不支持 socks4）；
+- 实测 500 条全量（8s 超时、60 并发）打 `https://api.deepai.org/deepai_code/models`：**0 条拿到真实上游响应**
+  （全部连接超时 / 隧道拒绝 / 407 / 上游直接断开），`upTime` / `responseTime` 字段不可信；
+- 结论：`PROXY_POOL` / `PROXY_POOL_FILE` 支持 `http(s)://` 与 `socks5://`，格式上传得进，但这个列表
+  没有可用性也没有「住宅」属性，免费公共代理还被上游风控与中间人干扰，进池只会把 12 个号一起拖成
+  `not_available`。仍维持 mihomo 里那 3 条实测住宅出口（`17960` / `17962` 等，条目 128/129）。
+
+## 131. 2026-12-15 issue #16：Agent 无限 Shell 循环 —— 上下文声明 320k + warn 透传静默砍头（v0.3.9）
+
+**现象（线上日志）**：issue #16 报 Agent 反复执行同一批 Shell 命令、不收敛、烧额度。翻线上
+近 500 条请求日志（14:21–19:01）：同一客户端 IP 的 `/v1/messages` + `deepseek-v4.1-flash`
+会话 31 分钟内 `messages` 从 9 涨到 104、请求体 417 KB → 648 KB，最后到 **1313 条 / 1.66 MB**
+被上游 400 `This conversation exceeds the context window. Compact it to continue.`；
+期间 30 次 502 `unexpected EOF`（33–122s）、1 次 408 `This call reached its time limit.`，
+客户端拿**同一请求体**重试 4–6 次。500 条里 279 条请求体 > 196 KB（`body_near_cap`）。
+网关的 Anthropic ↔ OpenAI 工具调用转换经核对无丢块，不是网关转换 bug；也跨 6 个账号、
+与出口代理无关（符合报者「直连也一样」）。
+
+**根因**：① `/v1/models` 的 `context_window` 仍下发上游标称 320,000，客户端据此不压缩历史；
+② 上游在 ~196 KB 起静默丢掉开头 system / 最初几轮（issue #7），模型失去任务与工具使用约束
+→ 退回反复探索；③ `body_cap_mode=warn` 把这些请求原样放行，只在日志告警；
+④ 长流式跑到 30–120s 上游断流（EOF / time limit），客户端重试放大成同一工具反复执行。
+
+**改动（v0.3.9）**：
+- `internal/respstate/budget.go`：删掉 2026-11-20 那张「9 个模型 320k / mimo 140k /
+  glyph 256k」表（只探尾部、测不出砍头），统一按 `min(标称值, 40000)` 计算可用上限；
+  环境变量覆盖（全局 / 按模型）保留，供临时调整。
+- `/v1/models` 的 `deepai.context_window` 改为可用值（40000），上游标称另放
+  `catalog_context_window`，`effective_context_window` 保留为同值别名。
+- `body_cap_mode` 默认 `warn` → `reject`（`DefaultSettings` / `Normalize` 空值），
+  超限请求在选号前直接 400 `invalid_request_error`，文案含字节数、上限、
+  `issue #7 / #16` 与英文 `compact the conversation history and retry` 提示。
+- 文档（api / limitations / config）同步；测试改口径（默认 reject、声明 40000、裁剪点）。
+
+**验证**：`go test ./...` 全绿、`go vet` / gofmt 干净；上线后 `/v1/models` 检查
+`context_window=40000`、`catalog_context_window=320000`；线上设置显式写
+`body_cap_mode=reject`（旧状态文件里存着 `warn`，改默认不会自动覆盖）。
+
+**已知取舍**：生产今天仍有 `deepseek-v4.1-flash` 成功吸收 154k tokens / 4.9 MB 的个例，
+但那是同一死循环会话堆积出来的（输出仅几十 token）；按 issue #7 的 196 KB 悬崖与
+`/v1/responses` 既有字节闸门统一取 40k 最安全，需要更大窗口可用环境变量按模型放开。
+EOF / time limit 是上游侧长流式稳定性问题，本次只能靠 gate 阻断死循环、减少无谓重试。
+
+## 132. 2026-12-16 客户端 0.3.60 同步：车道 9 → 10（v0.3.10）
+
+**背景**：`latest.yml` 已从 0.3.59 走到 **0.3.60**（`releaseDate` 2026-12-15T03:36:36.861Z，x64 843,110,552 B / arm64 813,817,608 B，
+sha512 `Z+7NQAFb…` / `FR2mh+hU…`，只列两个 `.exe`）。线上 `/healthz` 自 12-15 起 `lane_upstream=10` / `lane=9` / `lane_drift=1`，
+按条目 130 的口径「等带车道 10 的客户端发布 + 白盒复核再跟」，本轮把 0.3.59 与 0.3.60 两个安装包都下载解出做逐项 diff
+（x64 安装包 sha512 与 `latest.yml` 逐字节一致；0.3.59 解出的 asar / binCli / helper 与 12-10 记录逐项吻合）。
+
+| 复核项 | 0.3.59 | 0.3.60 |
+| --- | --- | --- |
+| `app.asar` | 36,220,909 B / 2,386 文件 | 36,256,604 B / 2,386 文件（`package.json` 0.3.60 / `t3codeCommitHash: 025c4d21e446`；`main.cjs` +6,125 B、`snapShot-*` 改名） |
+| `server.asar` | 267,815,077 B / 25,790 文件 | 294,124,224 B / 28,147 文件（+2,357） |
+| `binCli` | `binCli-BcJSXLZT.mjs` 13,206,603 B | `binCli-8M1oDADW.mjs` 13,218,251 B（1,506 个 `//#region` 同名对应，35 个区域变更，`src/deepai/*` 只 4 个） |
+| `DEEPAI_LANE_HEADERS` | `Theos:"9"` | **`Theos:"10"`**（`Instance` 仍是每进程 `randomBytes(16).hex`） |
+| 6 个 `X-DeepAI-Code-*` 头 / 端点 / 心跳 / 机器指纹 | — | **逐字符相同**（`machineId.ts` 区域只改车道字面量 + 目录 `harness` 透传） |
+| Proof 输入（`{n,a,m,i,v}` / `{n,b}`）与常驻 JSONL helper | helper `af2940d4…` | **逐字符相同**；helper sha256 `8f3a2491…`，实测 `--attest` 仍回一行 62 位 hex |
+| 顶层 `@earendil-works/pi-ai` `openai-completions.js` | 65,294 B / `f0dd1d00…` | **逐字节相同** |
+| `pi-coding-agent` 的 `openai-completions` chunk | 36,843 B / `3aae8673…` | **逐字节相同** |
+| `dsh-llm-pi-ai` 内联副本 | 64,433 B / `df81627c…` | **64,544 B / `345425e2…`**：上游 pi-ai 升级 + 拆出 `openai-completions-reasoning.js` / `openrouter-finish-reason.js`；新增 `reasoning_opaque`、OpenRouter `native_finish_reason`、`promptCacheKeyMode`、`supportsDeveloperRole` 只对 OpenAI 官方、两个 compat 开关；DeepAI provider 是 `openai-completions` + `supportsDeveloperRole:false`，请求体字段集合未变 |
+
+**客户端侧新增（协议面外，网关不用跟）**：模型目录多认一个可选 `harness:"deepseek"`（仅当无 `api` 时保留），
+DeepSeek 托管 harness 因此可动态吃目录里带 `harness` 的模型（不再只有固定的 `deepseek-v4.1-flash` / `-fast`）；
+压缩策略 `thresholdRatio` / `headroomTokens` 改按模型上下文窗口算；`launchKey` / `compactThread` 随会话下发。
+其余 31 个变更区域都是 UI / 编排 / auth / project。`DeepAIWebSearch.ts` 在 0.3.59 与 0.3.60 里都存在且两版无差异（与条目 125「整段移除」的记录对不上，本轮按解包事实记）。
+
+**结论与落地（v0.3.10，2026-12-16）**：`internal/model/types.go` 的 `LaneVersion` 9 → 10、`AppVersion` 0.3.59 → 0.3.60；
+`scripts/models-diff.py` 改按 `catalog_context_window` 比对（v0.3.9 起 `context_window` 是网关裁剪后的 40000）；
+上游实测 9 / 10 放行、11 返 426；线上导出 33 条四列零漂移（无模型增减），`docs/models.md` 刷新导出日期。
+测试跟口径（`client_test.go` 车道断言 10、`lane_test.go` 下一档改 11、`protocol_fixes_test.go` 漂移改 11）。

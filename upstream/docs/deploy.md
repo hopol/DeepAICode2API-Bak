@@ -75,10 +75,14 @@ sh scripts/deploy-vm.sh v0.2.1 -n         # 干跑：只打印将要做什么，
 - **出口池自愈**：`scripts/pool-heal.py` 由 `deepaicode2api-poolheal.timer` 每 30 分钟跑一轮
   （线上 `/root/pool_heal.py` 是它的拷贝）——用网关自身路径判死出口，再 `rotate-exit` / 新建候选 / 挪号；
   只原子改写 `PROXY_POOL_FILE`（mtime 热重载），不重启服务。目标出口数用 `POOL_TARGET` 调，默认 3。
+  两条实测口径（2026-12-13）：新建候选从 `cl` 开始试（`COUNTRIES[0]` 就是它）；候选按**出口 IP** 判重，
+  但**不要用 `curl_ok` 当最终判据**——它用同一把 `/root/.sk`，撞上 `check_in_refused`（账号级节流）
+  会把好出口全判死，真正的判据是网关 `admin checkin`。
 
-> `X-DeepAI-Code-Theos: 9` 是当前客户端（0.3.58 / 0.3.59）的车道（0.3.52–0.3.57 是 8，0.3.41–0.3.50 是 7）。车道门槛由上游随时调整：
+> `X-DeepAI-Code-Theos: 10` 是当前客户端（0.3.60）的车道（0.3.58–0.3.59 是 9，0.3.52–0.3.57 是 8，0.3.41–0.3.50 是 7）。车道门槛由上游随时调整：
 > 2026-11-18 是「只有 7」，2026-11-19 放宽成 ≤7 通过，2026-11-25 变为 7 / 8 窗口，2026-11-28 实测 7 已返回 426（仅 8 通过），
-> 2026-12-04 复测放宽成 ≤8，2026-12-06 上午开放 8 / 9 过渡窗口、**15:45（0.3.58 发布后）收紧为仅 9 通过（7 / 8 / 10 均 426）**（见 `docs/recon.md` §3）。
+> 2026-12-04 复测放宽成 ≤8，2026-12-06 上午开放 8 / 9 过渡窗口、**15:45（0.3.58 发布后）收紧为仅 9 通过（7 / 8 / 10 均 426）**，
+> 2026-12-16 实测 9 / 10 放行、11 返 426（网关 v0.3.10 起发 10）。详见 `docs/recon.md` §3。
 > 判断协议是否跟进要看 `/theos` 回的 `lane_version`（控制台概览的「上游车道」）。
 > `X-DeepAI-Code-Machine` 是计量模型的必需头，但只在**当日免费额度还没发下来**时硬性要求：
 > 缺头回 `403 machine_required`（body 带 `check_in`）；额度已发（`refresh_at` 有值）后缺头仍 200（2026-12-04 实测）。
@@ -96,6 +100,65 @@ sh scripts/deploy-vm.sh v0.2.1 -n         # 干跑：只打印将要做什么，
 >
 > Linux 上也可以用 `--network host` 让容器共享宿主回环，本机回调就能直接工作；
 > Docker Desktop（Windows/macOS）不具备这个语义。
+
+---
+
+## 九·三、部署到 Altare（Docker App）—— **现行生产**
+
+> 2026-12-14 落地并实测通过（v0.3.7），同日切为生产，liziai 那套（`scripts/deploy-vm.sh`，
+> systemd + 二进制）停用并清数据。容器跑在 uid 10001、没有 systemd，tailscaled 起不来
+> （见 changes §113），所以出口只能靠**同容器内的 mihomo**，不能用 tailnet 里的住宅出口。
+
+**日常发布就一条命令**（换镜像 tag → 等 live → `/healthz` 版本门禁，失败会退出码 1）：
+
+```bash
+git tag v0.3.8 && git push origin v0.3.8   # 推 tag，image.yml 自动构建 amd64+arm64
+sh scripts/deploy-altare.sh v0.3.8         # 换 tag + 门禁（回滚：拿上一个 tag 再跑一遍，/data 不动）
+```
+
+
+平台口径（实测 + 官方文档）：Docker App 的数据目录 `/data` 在重新部署镜像时保留；自带
+`https://<name>.go.altare.global`；自有域名用 `altr domains add`；资源从团队池扣
+（免费池 6 GB 内存 / 150% CPU / 10 GB 盘 / 4 个 slot）。
+
+**三个踩过的坑（都写进入口脚本了）**：
+
+1. **平台的 files API 与容器里的 `/data` 不是同一块存储**：`altr files put` 写的文件在容器里
+   看不见，`altr files ls` 也看不到容器自己写的状态文件。所以首启的状态与出口配置走**环境变量播种**：
+   `DEEPAI2API_SEED_STATE_B64` / `MIHOMO_CONFIG_B64`（gzip + base64，共约 29 KB，在平台 32 KB 上限内）。
+   入口脚本只在 `/data/.seed-*-done` 不存在时写一次；种下之后就可以把这两个变量删掉。
+2. **mihomo 起来需要几秒**（首次还要下订阅）：必须等池里的 `127.0.0.1:PORT` 真在听再起网关，
+   否则网关首轮出口预检失败退直连，被上游判 VPN，把号标成 error（实测 11/12 个号被标）。
+   入口脚本用 `/proc/net/tcp` 等（Alpine 的 busybox 不一定带 `nc -z`）。
+3. **池里的坏出口要摘**：2026-12-14 实测 `17961`（teleapi 美国）那条被判 VPN，只留
+   `17960` / `17962`（与 liziai 线上的 2 条一致），`assign-proxy reassign` 之后 `checkin 12/12`。
+
+```bash
+# 1) 镜像：tag 推送即由 image.yml 构建（amd64 + arm64 → GHCR，包 public）
+git tag v0.3.7 && git push origin v0.3.7
+
+# 2) 建 app（数据目录 = 镜像的 VOLUME /data）
+altr docker create deepaicode2api ghcr.io/2951461586/deepaicode2api-gw:v0.3.7 \
+  --port 10087 --memory 1024 --cpu 50 --disk 3072 --location nl-ams
+
+# 3) 变量（值走 --env-file 或 MSYS2_ARG_CONV_EXCL，别让 Git Bash 把 /data 改成 D:/）
+altr docker env set deepaicode2api DEEPAI2API_ADMIN_PASSWORD=… DEEPAI2API_MASTER_KEY=… \
+  DEEPAI_MACHINE_ID=… PROXY_POOL=http://127.0.0.1:17960,http://127.0.0.1:17962
+# 首启播种（只在第一次需要；种完即可 unset）：
+#   DEEPAI2API_SEED_STATE_B64=$(gzip -9c 状态文件 | base64 -w0)
+#   MIHOMO_CONFIG_B64=$(gzip -9c mihomo config.yaml | base64 -w0)
+
+# 4) 换版本：只换 tag，/data 不动
+altr docker set deepaicode2api --tag v0.3.8
+altr docker info deepaicode2api            # digest / 最近部署
+altr logs deepaicode2api --since 10m       # 应用日志 + [mihomo] 启动日志
+```
+
+- 网关校验：`curl https://<app>.go.altare.global/healthz` 期望
+  `accounts=12 ready=12 degraded=0 models=33 encrypted=true canary_ok=true`。
+  `lane_upstream` 随上游变（2026-12-16 起网关发 10，与 `lane_compiled` 一致；过渡窗口内上游同时放行 9 / 10）。
+- 账号被误标 error 时：`POST /admin/api/accounts {"action":"clear-errors"}` + `POST /admin/api/checkin {}`。
+- 镜像里 mihomo 的版本由 `MIHOMO_VERSION` 决定，只钉版本不校验 sha256。
 
 ---
 
