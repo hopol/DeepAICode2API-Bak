@@ -93,18 +93,31 @@
 - **预置桌面端形状**（`preset_desktop_shape`，默认关）：对已确认需要桌面端形状的
   调用方（按 API Key 记忆 10 分钟），在首次发送前补 system 消息，省掉一次注定
   失败的 400。关闭时仍走「透传 → 400 → 补形状重试」的学习路径；
-- **请求体上限与超限处置**（v0.3.9 起，`context_body_bytes` 默认 196608、
-  `body_cap_mode` 默认 `reject`）：上游在约 196 KB 处会对请求体「静默砍头」
+- **上游目录是承诺，不是事实**（v0.3.12）：目录把某模型标为可用/默认，不等于上游端点真的
+  接受它 —— 2026-12-18 线上 `nemotron-3.5-lightning-free` 作为默认模型仍返回 24 次
+  `400 model_not_found`、`subq-savant-1.4` 确定性不可用。网关把这类拒绝记成 10 分钟时效的
+  可用性事实（`modelhealth.go`）：5 分钟内连续 2 次进入不可用，成功一次即清除；
+  `defaultModelID` / `canaryModel` 自动跳过不可用模型（退到目录里第一个可用的免费模型），
+  `/healthz` 的 `models_unavailable` 展示当前事实；不持久化、重启重新观察；
+  2026-12-19 02:03Z 还看到目录**摇摆**：同一天晩上曾拉到「 9 个 flash 模型重新免费 / 免费 13 个 /
+  默认 `glm-5.3-flash`」的变体，7 分钟后重启再拉又回到「4 免费 / 默认
+  `nemotron-3.5-lightning-free`」（后者是 02:10Z 与 02:18Z 两次拉取的结果）；
+  `nemotron-3.5-lightning-free` 直至 12-18 21:34Z 仍偶发同一 400、canary 24h 内 7 次
+  `not available on this endpoint`。上下架、改价、目录灰度为上游行为，网关只按当前目录 +
+  可用性事实自适应，不做硬编码（`docs/models.md` 以最近一次稳定拉取为准）；
+- **请求体上限与超限处置**（v0.3.9 起，`context_body_bytes` 代码默认 196608、
+  `body_cap_mode` 默认 `reject`；**线上 2026-12-19 起设为 192512（188 KB）**）：上游在约 196 KB 处会对请求体「静默砍头」
   （issue #7：保留尾部、丢掉开头的 system / 最初几轮，`usage.prompt_tokens`
-  钉在约 40k）。`reject` 直接回 `400 invalid_request_error` 并说明字节数、上限与
-  压缩历史提示，不再把已知会被截断的请求送上去（issue #16）；控制台可改回 `warn`
+  钉在约 40k）。`reject` 直接回 `400 invalid_request_error`（`error.code=context_length_exceeded`）
+  并说明字节数、上限与压缩历史提示，不再把已知会被截断的请求送上去（issue #16）；控制台可改回 `warn`
   （只把这类请求记进日志 `body_near_cap` + WARN，阈值 90%）。环境变量
   `DEEPAI2API_CONTEXT_BODY_BYTES` 仍可兜底（控制台设置优先）；
 - **三类超时预算**（v0.1.28 起可在控制台调）：`nonstream_budget_sec`（非流式请求
   整体预算，默认 180s、区间 30~600）取代了旧的硬编码 90s——2026-11-25 线上 6h 内
   `/v1/chat/completions` 的 60 次 504 全部落在 `ms=90000` 上；`stream_idle_sec`
-  （流式帧间空闲，默认 120s）与 `first_byte_sec`（非流式等首字节，默认 300s）
-  分别覆盖「流卡住」与「长思考还没出首字节」两种长尾；
+  （流式帧间空闲，默认 120s）与 `first_byte_sec`（等首字节，流式与非流式都用它，默认 300s）
+  分别覆盖「流卡住」与「长思考/上游排队还没出首字节」两种长尾（后者 2026-12-18
+  起也适用于流式，之前流式首字节被 120s 误杀）；
 - **上游长流式的稳定性是模型级的**（2026-12-12 线上实测）：`gpt-6-luna` 的
   `/v1/responses` 24h 错误率 **14%（49/361）**，形态是请求跑到 30–130s 后
   `unexpected EOF` 或空闲超时，且高度集中在高峰时段（12-11 23:00–00:00 占 45 次）；

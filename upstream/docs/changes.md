@@ -14,6 +14,13 @@
 
 | 版本 | 条目 | 一句话 |
 | --- | --- | --- |
+| v0.3.16 | 139 | 扫描收口：`pool-heal.py` `ekey()` 剥 `user:pass@`（修 5 条认证 SOCKS5 出口绕过网关判活的盲区，selfcheck 加断言；07:37Z 首轮 13/13 全 `活`）+ `deploy-altare.sh` 控制面 `altr` 调用重试 3 次（含 already deploying）+ 文档同步 `pool-v2.txt`/13 出口 + 部署上线 `v0.3.16`（07:36Z，健康）；客户端 0.3.60 零漂移；目录部署后再扫 `subq-savant-1.4` 下线 / `flint-v1.1` 新增（仍 35 条 4 免费 31 付费）并同步 `models.md` |
+| v0.3.15 | 138 | 容器内出口池自愈循环 + `PROXY_POOL_FILE` 热重载（Dockerfile 内置 python3/curl/pool-heal；入口首启播种池文件并 unset `PROXY_POOL`，后台循环每 30 分钟以 app 用户跑 pool-heal，日志 `[pool-heal]`）；线上切 `PROXY_POOL_FILE=/data/deepaicode2api.pool.txt` + `UR_API_KEY`，首轮 8 出口全活；旧 VM timer 残留与项目测试/临时/备份文件清理 |
+| v0.3.14（部署） | 137 | 例行扫描：客户端仍 0.3.60 零漂移；目录 02:03Z 短暂出现「13 免费 / 默认 glm-5.3-flash」变体、02:10Z / 02:18Z 两次拉取又回到「4 免费 / 默认 nemotron」（上游目录摇摆，models.md 不动、写入 limitations）；v0.3.14 真正上线（tag 已指但未拉新镜像，`redeploy` 后 digest `0d147ae`）；body cap 线上 196608 → 192512（188 KB，治 192–194 KB 请求流式 2m 无数据 502）；`audit.py` 7 PASS |
+| v0.3.14 | 136 | PR #17 移植：`theos_exhausted`（QuotaUntil）只拦付费模型 —— `EligibleForQuota` + `PlanOrder` fallback 档忽略 QuotaUntil + `HasEligibleFor` 同口径 + `markResult` 成功不清 QuotaUntil；用线上两个负余额账号（`pwvjkhiq1hwz` / `zupxzenogljb`）真实数据做集成验证：付费避开、免费仍 200 |
+| v0.3.13 | 135 | 续深化：4 条流式写入器合并为**提交点状态机**（首字节前出错回 HTTP 错误信封、之后回协议内 error 事件；SSE 头惰性提交）+ 选号计划 `pool.PlanRoute` 并入 sticky / 同号重试 / 出口冷却（`poolsvc.Route` 唯一执行入口）+ `audit.py` 并发下对账重试收敛；线上 S1/S2 对账 Δ=43 全 PASS |
+| v0.3.12 | 134 | 深入重构（减法）：单一结果事实流（`OutcomeFailed` + `recordOutcome` 唯一写入 + `gateway_outcomes_total`，修 `/metrics` 端点直方图漏 label 的重复样本 bug）+ 错误策略单源 `policyFor`（Anthropic 超时统一 504）+ 纯函数选号规划 `pool.PlanOrder`（preferred/quota/fallback 可解释）+ 模型可用性事实 `modelhealth`（`model_not_found` 10 分钟时效、默认模型自动降级、`/healthz.models_unavailable`）+ `scripts/audit.py` 证据管线；线上 S1/S2 对账 Δoutcomes=Δstats=Δlogs=48 全 PASS |
+| v0.3.11 | 133 | 线上深度扫描七项优化：body-cap 400 标准错误码 `context_length_exceeded`（三套路由）+ 流式首字节预算拆到 `first_byte_sec`（治 251 条 2m 空闲误杀）+ `output_len` 计入工具调用 + 粘性号 409 先等再同号重试（保前缀缓存）+ `assign-proxy` 指定出口（8001→8004 挪号）+ 版本检查 403 回退/失败缓存 60s + `log_keep` 3000 / `request_timeout` 300；同轮上游目录 33→35（免费 11→4、`default` = `nemotron-3.5-lightning-free`）；线上压测 16/24/32 并发全 200 |
 | v0.3.10 | 132 | 客户端 **0.3.60** 同步：白盒复核（0.3.59 → 0.3.60 双包 diff）唯一协议变更是车道 **9 → 10**（`Theos:"10"`）+ `AppVersion`；`LaneVersion` 10 / `AppVersion` 0.3.60 已跟，上游实测 9 / 10 放行、11 返 426；模型目录 33 条四列零漂移（`models-diff.py` 改读 `catalog_context_window`） |
 | v0.3.9 | 131 | issue #16 排查与收口：线上 `/v1/messages` + `deepseek-v4.1-flash` 单会话 31 分钟涨到 104 → 1313 条消息 / 1.66 MB 才被上游 400（context window），期间 502 unexpected EOF / 408 time limit 被客户端原样重试 —— 根因是上游 ~196 KB 静默砍头（issue #7）叠加 `/v1/models` 仍声明 320k + `body_cap_mode=warn` 透传。改用统一可用上限 40000 下发（`context_window` 即可用值，上游标称另放 `catalog_context_window`）、`body_cap_mode` 默认 `reject`（400 文案带压缩提示） |
 | 未发版（v0.3.7 之后） | 130 | 例行扫描：客户端仍 0.3.59（零漂移）；模型目录 32 → **33**（新增 `qwen-4-35b-a3b` / `deepseek-v4.1-flash-1214` / `gpt-6.3-astra`，下线 `qwen-3.8-flash` / `gpt-6.2-astra`）并刷新 docs/models.md；线上 v0.3.7 健康，观测到 `lane_upstream=10`（只观测不抬车道）；geonode 公开代理列表 500 条实测 0 条可达，不接入出口池 |
@@ -85,6 +92,9 @@
 
 #### 条目 115–144 → [`docs/changes/entries-115-144.md`](changes/entries-115-144.md)
 
+- 137 2026-12-19 例行扫描 + 上游目录摇摆（短暂 13 免费 / 默认 glm-5.3-flash，随后回到 4 免费 / nemotron）+ v0.3.14 上线 + body cap 188 KB
+- 139 2026-12-21 扫描收口 + v0.3.16 上线（pool-heal 认证出口 ekey 盲区、控制面重试、目录 subq→flint-v1.1）
+- 138 2026-12-19 容器内出口池自愈循环 + `PROXY_POOL_FILE` 热重载（v0.3.15）+ 旧 VM/timer 与项目测试/临时/备份文件清理
 - 132 2026-12-16 客户端 0.3.60 同步：车道 9 → 10（白盒复核双包 diff，`LaneVersion` 10 / `AppVersion` 0.3.60，目录 33 条零漂移）（v0.3.10）
 - 130 2026-12-15 例行扫描（客户端 0.3.59 零漂移 / 目录 32→33 / lane_upstream 10 观测 / geonode 代理列表实测 0/500 不可用）
 - 123 2026-12-08 出口池定时自愈（`scripts/pool-heal.py` + 30 分钟 timer，判死走网关路径）+ 0.3.58 本机升级与 recon 补块（无协议变更）

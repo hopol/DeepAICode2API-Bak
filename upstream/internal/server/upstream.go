@@ -14,6 +14,7 @@ import (
 	"deepaicode2api/internal/gateway"
 	"deepaicode2api/internal/httpx"
 	"deepaicode2api/internal/logx"
+	"deepaicode2api/internal/pool"
 	"deepaicode2api/internal/poolsvc"
 	"deepaicode2api/internal/proxy"
 	"deepaicode2api/internal/store"
@@ -80,20 +81,18 @@ func (s *Server) openModel(ctx context.Context, path string, body []byte, affini
 	)
 	// 会话粘性：同一会话优先回上次用过的号（前缀缓存 / 上游会话上下文都在那）。
 	// 首次尝试用粘性号；之后的重试默认换号，只有「瞬时故障」才同号再来一次。
-	prefer := s.Pool.StickyAccount(affinity)
+	sticky := s.Pool.StickyAccount(affinity)
 	// retrySame 非空表示下一轮优先重试这个号（见 sameAccountRetryable）。
 	retrySame := ""
 	sameRetried := make(map[string]bool, 1)
 	deadline := time.Now().Add(s.admissionWait)
 	for i := 0; i < maxTries; i++ {
-		avoid := s.avoidCoolingProxy
-		if retrySame != "" {
-			prefer = retrySame
-			// 同号重试时不再排除「出口冷却」：单次传输抖动后允许先在同号再试一次保前缀缓存。
-			avoid = nil
-		}
-		acct, ok, candidates := s.Pool.PickAvoidingFor(group, prefer, avoid, requireQuota)
-		prefer = ""
+		// 选号是**一份可解释的计划**（pool.PlanRoute）：同号重试 > 会话粘性 >
+		// 常规轮询（避开冷却出口）。执行层只按计划顺序占槽位，不再各自判断。
+		acct, ok, candidates, _ := s.Pool.Route(pool.RoutePlan{
+			Group: group, Sticky: sticky, RetrySame: retrySame,
+			AvoidCooling: s.avoidCoolingProxy, RequireQuota: requireQuota,
+		})
 		retrySame = ""
 		if !candidates {
 			// 池里没有可调度账号（全被拦 / 分组为空）：交给 noAccountError 说明原因。
@@ -178,7 +177,7 @@ func (s *Server) tryOpenAccount(ctx context.Context, acct *deepai.Account, req o
 		s.noteProxyResult(acct, true)
 		s.Pool.MarkResult(acct.ID, true, "")
 		s.Pool.BindSticky(req.affinity, acct.ID)
-		resp.Body = s.holdResponseBody(resp.Body, acct.ID, req.stream, req.rt)
+		resp.Body = s.holdResponseBody(resp.Body, acct.ID, req.rt)
 		return attemptOutcome{resp: resp}
 	}
 
@@ -218,7 +217,7 @@ func (s *Server) tryOpenAccount(ctx context.Context, acct *deepai.Account, req o
 				if retry.StatusCode/100 == 2 {
 					s.Pool.MarkResult(acct.ID, true, "")
 					s.Pool.BindSticky(req.affinity, acct.ID)
-					retry.Body = s.holdResponseBody(retry.Body, acct.ID, req.stream, req.rt)
+					retry.Body = s.holdResponseBody(retry.Body, acct.ID, req.rt)
 					return attemptOutcome{resp: retry}
 				}
 				payload2, _ := io.ReadAll(io.LimitReader(retry.Body, 4<<20))
@@ -276,6 +275,22 @@ func (s *Server) tryOpenAccount(ctx context.Context, acct *deepai.Account, req o
 		return attemptOutcome{err: httpErr}
 	// 容量拒绝：池里还有空槽就立刻换号；整池都满了才按 Retry-After 等一次。
 	case actWaitCapacity:
+		// 会话粘性优先：如果这个号就是本会话绑定的号，先等一小会儿再同号重试一次，
+		// 避免一次换号就把前缀缓存丢掉（2026-12-18 线上：切换账号后缓存命中
+		// 从 71% 掉到 45%，140/1656 次轮次发生切号）。只等一次，超时或仍忙就按旧逻辑换号。
+		if acct.ID == s.Pool.StickyAccount(req.affinity) && !sameRetried[acct.ID] {
+			sameRetried[acct.ID] = true
+			wait := deepai.RetryAfter(resp, 2*time.Second)
+			if wait > stickyBusyWait {
+				wait = stickyBusyWait
+			}
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return attemptOutcome{err: ctx.Err(), stop: true}
+			}
+			return attemptOutcome{err: httpErr, retrySame: acct.ID}
+		}
 		if s.Pool.HasFree() {
 			return attemptOutcome{err: httpErr}
 		}
@@ -303,16 +318,16 @@ const checkInSlowWarn = 2 * time.Second
 // 两条「返回 2xx」的路径（正常响应与请求体形状回退重试）必须完全一致：
 // 漏掉任何一层，上游发完首帧后挂住时就会把连接与账号槽位一起挂到客户端断开。
 // 历史上回退路径就漏了外层，这是回归测试要锁住的点。
-func (s *Server) holdResponseBody(body io.ReadCloser, acctID string, stream bool, rt store.Runtime) io.ReadCloser {
-	firstByte := rt.StreamIdle
-	if !stream {
-		// 非流式：首字节可能要等很久（长思考），之后才按帧间空闲判死。
-		firstByte = rt.FirstByte
-	}
+//
+// 首字节预算流式与非流式统一用 first_byte_sec：上游排队 / 长思考下 SSE 首帧
+// 也可能超过两分钟（2026-12-18 线上 251 条 502 全是 120s 无数据，
+// deepseek-v4.1-flash 成功请求的 p99 就贴着 118.5s）；拿到首字节后仍切回
+// stream_idle_sec 的帧间空闲预算，发完首帧挂住照样判死。
+func (s *Server) holdResponseBody(body io.ReadCloser, acctID string, rt store.Runtime) io.ReadCloser {
 	return newIdleTimeoutBody(
 		s.Pool.WrapBody(body, acctID),
 		rt.StreamIdle,
-		firstByte,
+		rt.FirstByte,
 	)
 }
 
@@ -346,60 +361,37 @@ func (s *Server) callJSON(ctx context.Context, path string, payload map[string]a
 }
 
 // writeUpstreamErr 把上游错误原样（或包装后）返回给客户端。
+//
+// 分类全部来自 policyFor（见 upstream_policy.go）：这里只负责把策略写出去，
+// 不再自己重写一遍错误类型判断（错误信封与日志状态用同一份分类）。
 func writeUpstreamErr(w http.ResponseWriter, err error) {
-	var bce *bodyCapError
-	if errors.As(err, &bce) {
-		// issue #7 的 reject 模式：这是调用方的请求形状问题，不是上游故障，
-		// 回 400 invalid_request_error（而不是 502 upstream_error）。
-		httpx.WriteErr(w, http.StatusBadRequest, bce.Error(), "invalid_request_error")
+	p := policyFor(err)
+	if p.clientGone || p.status == 0 {
 		return
 	}
-	var he *deepai.HTTPError
-	if errors.As(err, &he) {
-		if json.Valid(he.Body) && len(he.Body) > 0 {
-			// 走统一的原始 JSON 写出：Content-Type 与状态码只在 writeRawJSON 一处维护，
-			// 避免每个错误分支各拼一遍响应头。写的是 JSON，不是 HTML。
-			httpx.WriteRawJSON(w, he.Status, he.Body)
-			return
-		}
-		httpx.WriteErr(w, he.Status, he.Error(), "upstream_error")
+	if len(p.rawBody) > 0 {
+		// 上游回了合法 JSON：原样透传（Content-Type/状态码由 WriteRawJSON 维护）。
+		httpx.WriteRawJSON(w, p.status, p.rawBody)
 		return
 	}
-	if errors.Is(err, context.Canceled) {
+	if p.code != "" {
+		httpx.WriteErrCode(w, p.status, p.message, p.openaiType, p.code)
 		return
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		httpx.WriteErr(w, http.StatusGatewayTimeout, "上游请求超时", "upstream_error")
-		return
-	}
-	httpx.WriteErr(w, http.StatusBadGateway, err.Error(), "upstream_error")
+	httpx.WriteErr(w, p.status, p.message, p.openaiType)
 }
 
 // writeAnthropicUpstreamErr 按 Anthropic 错误结构回传上游错误。
 func writeAnthropicUpstreamErr(w http.ResponseWriter, err error) {
-	var bce *bodyCapError
-	if errors.As(err, &bce) {
-		writeAnthropicErr(w, http.StatusBadRequest, "invalid_request_error", bce.Error())
+	p := policyFor(err)
+	if p.clientGone || p.status == 0 {
 		return
 	}
-	var he *deepai.HTTPError
-	if errors.As(err, &he) {
-		typ := "api_error"
-		switch he.Status {
-		case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
-			typ = "invalid_request_error"
-		case http.StatusUnauthorized, http.StatusForbidden:
-			typ = "authentication_error"
-		case http.StatusTooManyRequests:
-			typ = "rate_limit_error"
-		}
-		writeAnthropicErr(w, he.Status, typ, he.Error())
+	if p.code != "" {
+		writeAnthropicErrCode(w, p.status, p.anthropicType, p.message, p.code)
 		return
 	}
-	if errors.Is(err, context.Canceled) {
-		return
-	}
-	writeAnthropicErr(w, http.StatusBadGateway, "api_error", err.Error())
+	writeAnthropicErr(w, p.status, p.anthropicType, p.message)
 }
 
 // admissionWait / admissionPoll 是「池里暂时没有空槽」时的排队上限与轮询间隔。
@@ -410,3 +402,6 @@ const (
 	admissionWait = 2 * time.Second
 	admissionPoll = 50 * time.Millisecond
 )
+
+// stickyBusyWait 是「粘性账号 409 session_busy」时愿意为保住前缀缓存多等多久的上限。
+const stickyBusyWait = 2 * time.Second

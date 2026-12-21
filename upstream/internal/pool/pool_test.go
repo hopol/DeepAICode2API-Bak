@@ -255,3 +255,129 @@ func TestHasQuotaNegativeBalance(t *testing.T) {
 		}
 	}
 }
+
+// TestPlanOrderExplainsReasons 固化纯函数规划器的顺序与理由（可解释、可回放）。
+func TestPlanOrderExplainsReasons(t *testing.T) {
+	now := time.Now().Unix()
+	preferred, highFail, lowFail, zero, blocked, skipped := acct("preferred", ""),
+		acct("highfail", ""), acct("lowfail", ""), acct("zero", ""), acct("blocked", ""), acct("skipped", "")
+	preferred.Failures = 2
+	highFail.Failures = 3
+	lowFail.Failures = 1
+	for _, a := range []*model.Account{preferred, highFail, lowFail} {
+		a.Theos = &model.Allowance{Enabled: true, Balance: "5", CheckedAt: now}
+	}
+	zero.Theos = &model.Allowance{Enabled: true, Balance: "0", CheckedAt: now}
+	blocked.Status = model.StatusBlocked
+	accounts := []*model.Account{highFail, preferred, lowFail, zero, blocked, skipped}
+	skip := func(a *model.Account) bool { return a.ID == "skipped" }
+
+	// 免费模型（requireQuota=false）：preferred → 有额度档按失败数排序 → 零额度档兜底。
+	plan := PlanOrder(accounts, "", "preferred", skip, false, 0)
+	got := make([]string, 0, len(plan))
+	for _, c := range plan {
+		got = append(got, string(c.Reason)+":"+c.Account.ID)
+	}
+	want := []string{"preferred:preferred", "quota:lowfail", "quota:highfail", "fallback:zero"}
+	if len(got) != len(want) {
+		t.Fatalf("计划 = %v，期望 %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("计划第 %d 项 = %q，期望 %q（完整 %v）", i, got[i], want[i], got)
+		}
+	}
+
+	// 付费模型（requireQuota=true）：没有 fallback 档，零余额账号不进计划。
+	plan = PlanOrder(accounts, "", "", skip, true, 1)
+	for _, c := range plan {
+		if c.Reason == PlanReasonFallback || c.Account.ID == "zero" {
+			t.Fatalf("付费模型不应包含零余额兜底: %v", c.Account.ID)
+		}
+	}
+	if len(plan) != 3 {
+		t.Fatalf("付费计划应有 3 个有额度账号，实际 %d", len(plan))
+	}
+}
+
+// TestPlanRouteOrderAndFallback 固化「同号重试 > 粘性 > 常规轮询（避冷却）」的
+// 单一计划顺序，以及冷却全部命中时的兜底。
+func TestPlanRouteOrderAndFallback(t *testing.T) {
+	now := time.Now().Unix()
+	a, b, c := acct("a", ""), acct("b", ""), acct("c", "")
+	for _, x := range []*model.Account{a, b, c} {
+		x.Theos = &model.Allowance{Enabled: true, Balance: "5", CheckedAt: now}
+	}
+	accounts := []*model.Account{a, b, c}
+
+	plan := PlanRoute(accounts, RoutePlan{Sticky: "a", RetrySame: "b", Cursor: 0})
+	if len(plan) != 3 || plan[0].Reason != PlanReasonRetrySame || plan[0].Account.ID != "b" ||
+		plan[1].Reason != PlanReasonSticky || plan[1].Account.ID != "a" {
+		t.Fatalf("计划顺序错: %+v", plan)
+	}
+
+	// 冷却排除粘性号：无同号重试时日计划跳过粘性号。
+	cool := func(x *model.Account) bool { return x.ID == "a" }
+	plan = PlanRoute(accounts, RoutePlan{Sticky: "a", AvoidCooling: cool})
+	for _, cand := range plan {
+		if cand.Account.ID == "a" && cand.Reason == PlanReasonSticky {
+			t.Fatalf("冷却中的粘性号不应进 sticky 档: %+v", plan)
+		}
+	}
+	if len(plan) == 0 || plan[0].Account.ID == "a" {
+		t.Fatalf("应优先选未被冷却的账号: %+v", plan)
+	}
+
+	// 全部冷却：放开冷却兜底，仍给出候选（宁可走慢出口也不对外 429）。
+	allCool := func(*model.Account) bool { return true }
+	plan = PlanRoute(accounts, RoutePlan{Sticky: "a", AvoidCooling: allCool})
+	if len(plan) == 0 {
+		t.Fatal("全部冷却时应回退常规调度而不是空计划")
+	}
+
+	// 同号重试忽略出口冷却（单次抖动后先保前缀缓存）。
+	plan = PlanRoute(accounts, RoutePlan{RetrySame: "a", AvoidCooling: allCool})
+	if len(plan) == 0 || plan[0].Reason != PlanReasonRetrySame || plan[0].Account.ID != "a" {
+		t.Fatalf("同号重试应忽略冷却: %+v", plan)
+	}
+}
+
+// TestQuotaExhaustedStillPickableForFreeModels 固化 PR #17：theos_exhausted
+// （QuotaUntil）只影响计量模型；免费模型仍可选到该账号，付费模型必须避开，
+// 且 HasEligibleFor 与选号同口径。
+func TestQuotaExhaustedStillPickableForFreeModels(t *testing.T) {
+	s := New()
+	a := acct("q", "")
+	a.QuotaUntil = time.Now().Add(time.Hour).Unix()
+	accounts := []*model.Account{a}
+
+	// 免费模型（requireQuota=false）：首轮跳过耗尽号，兜底档仍能选中它。
+	if got := s.PickFilteredFor(accounts, "", nil, false); got == nil || got.ID != "q" {
+		t.Fatalf("免费模型应能兜底选到 theos_exhausted 账号，实际 %v", got)
+	}
+	// 付费模型（requireQuota=true）：不得选中。
+	if got := s.PickFilteredFor(accounts, "", nil, true); got != nil {
+		t.Fatalf("付费模型不应选中 theos_exhausted 账号，实际 %v", got.ID)
+	}
+	if !s.HasEligibleFor(accounts, "", false) {
+		t.Fatal("免费模型应认为 theos_exhausted 账号可用（兜底档）")
+	}
+	if s.HasEligibleFor(accounts, "", true) {
+		t.Fatal("付费模型不应认为 theos_exhausted 账号可用")
+	}
+
+	// 计划函数同口径：免费 PlanOrder/PlanRoute 有 fallback 档；付费没有候选。
+	freePlan := PlanOrder(accounts, "", "", nil, false, 0)
+	if len(freePlan) != 1 || freePlan[0].Account.ID != "q" || freePlan[0].Reason != PlanReasonFallback {
+		t.Fatalf("免费 PlanOrder 应以 fallback 档包含耗尽号: %+v", freePlan)
+	}
+	if paidPlan := PlanOrder(accounts, "", "", nil, true, 0); len(paidPlan) != 0 {
+		t.Fatalf("付费 PlanOrder 不应有候选: %+v", paidPlan)
+	}
+	if freeRoute := PlanRoute(accounts, RoutePlan{}); len(freeRoute) != 1 {
+		t.Fatalf("免费 PlanRoute 应有候选: %+v", freeRoute)
+	}
+	if paidRoute := PlanRoute(accounts, RoutePlan{RequireQuota: true}); len(paidRoute) != 0 {
+		t.Fatalf("付费 PlanRoute 不应有候选: %+v", paidRoute)
+	}
+}

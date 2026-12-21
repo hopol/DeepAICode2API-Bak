@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""出口池自愈（systemd timer 每 30 分钟）：清理死出口、补进新出口。
+"""出口池自愈（容器入口后台循环 / 旧 VM systemd timer 每 30 分钟）：清理死出口、补进新出口。
 
 判定与替换的口径（都是踩坑换来的）：
 
@@ -10,7 +10,7 @@
   因为那是出口探测没通过时的兜底直连，不一定是出口坏。
 - 替换顺序：先 rotate-exit（免费、不动池文件）→ 再新建候选（上限 CREATE_TRIES）
   → 都不成，就把这些号挪到现有最闲出口，死出口留到下轮，不影响服务。
-- 改的是 /etc/deepaicode2api.pool.txt（mtime 热重载），不重启、不中断在途请求。
+- 改的是 PROXY_POOL_FILE（线上 /data/deepaicode2api.pool-v2.txt，mtime 热重载），不重启、不中断在途请求。
 """
 
 import json
@@ -21,15 +21,17 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-ENV = "/etc/deepaicode2api.env"
-POOLFILE = "/etc/deepaicode2api.pool.txt"
-LOCKFILE = "/root/.pool_heal.lock"
-URKEY = "/root/.urkey"
-SK = "/root/.sk"
-SKM = "/root/.skm"
-API = "https://api.bringyour.com"
-GW = "http://127.0.0.1:10087"
-LANE = "9"
+ENV = os.environ.get("DEEPAI2API_ENV_FILE", "/etc/deepaicode2api.env")
+POOLFILE = (os.environ.get("POOL_HEAL_POOLFILE")
+            or os.environ.get("PROXY_POOL_FILE")
+            or "/etc/deepaicode2api.pool.txt")
+LOCKFILE = os.environ.get("POOL_HEAL_LOCK", "/root/.pool_heal.lock")
+URKEY = os.environ.get("POOL_HEAL_URKEY_FILE", "/root/.urkey")
+SK = os.environ.get("POOL_HEAL_SK_FILE", "/root/.sk")
+SKM = os.environ.get("POOL_HEAL_SKM_FILE", "/root/.skm")
+API = os.environ.get("POOL_HEAL_UR_API", "https://api.bringyour.com")
+GW = os.environ.get("POOL_HEAL_GW", "http://127.0.0.1:10087")
+LANE = os.environ.get("POOL_HEAL_LANE", "10")
 POOL_TARGET = int(os.environ.get("POOL_TARGET", "3"))  # 目标出口条数（不够就增补）
 MAX_REPLACE = 2     # 每轮最多处理两条死出口（控住运行时长）
 ROTATE_TRIES = 3    # 每条死出口的 rotate-exit 次数
@@ -77,6 +79,9 @@ def sh(args, timeout):
 
 
 def envval(key):
+    v = (os.environ.get(key) or "").strip()
+    if v:
+        return v
     for line in read_text(ENV).splitlines():
         if line.startswith(key + "="):
             return line.split("=", 1)[1].strip()
@@ -84,9 +89,15 @@ def envval(key):
 
 
 def ekey(u):
-    """出口比较键：账号里存 host:port（无 scheme），池文件里有 https://。"""
+    """出口比较键：账号里存 host:port（无 scheme、无认证），池文件里可能带 scheme 与 user:pass@。"""
     u = (u or "").strip().lower()
-    return re.sub(r"^[a-z][a-z0-9+.-]*://", "", u).rstrip("/")
+    u = re.sub(r"^[a-z][a-z0-9+.-]*://", "", u)
+    return u.rsplit("@", 1)[-1].rstrip("/")
+
+
+def short(u):
+    """日志里的出口短标签：只取 host 尾部，绝不把 user:pass@ 写进日志。"""
+    return ekey(u).rsplit(":", 1)[0][-8:]
 
 
 def admin(path, body):
@@ -126,8 +137,12 @@ def probe_account(aid):
     return bool(res[0].get("ok")), (res[0].get("err") or "")[:120]
 
 
+def ur_key():
+    return (os.environ.get("UR_API_KEY") or "").strip() or read_text(URKEY).strip()
+
+
 def ur_api(path, body=None, method="POST"):
-    args = ["curl", "-sS", "-m", "60", "-X", method, "-H", "Authorization: Bearer " + read_text(URKEY).strip()]
+    args = ["curl", "-sS", "-m", "60", "-X", method, "-H", "Authorization: Bearer " + ur_key()]
     if body is not None:
         args += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
     try:
@@ -146,13 +161,18 @@ def ur_clients():
 
 
 def curl_ok(url):
-    """快速预筛（车道 9 两次 200）。只是预筛，最终以网关为准。"""
+    """快速预筛（当前车道两次 200）。只是预筛，最终以网关为准；
+    没有 /root/.sk（容器内）时跳过预筛，交给网关 checkin 判定。"""
+    key = read_text(SK).strip()
+    if not key:
+        return True
+    machine = read_text(SKM).strip()
     for _ in range(2):
         raw = sh(
             [
                 "curl", "-sS", "--connect-timeout", "8", "-m", "30", "-x", url,
-                "-H", "Api-Key: " + read_text(SK).strip(),
-                "-H", "X-DeepAI-Code-Machine: " + read_text(SKM).strip(),
+                "-H", "Api-Key: " + key,
+                "-H", "X-DeepAI-Code-Machine: " + machine,
                 "-H", "X-DeepAI-Code-Theos: " + LANE,
                 "https://api.deepai.org/deepai_code/theos",
             ],
@@ -252,7 +272,7 @@ def try_replace(url, ids):
             time.sleep(5)
             ok, err = probe_account(ids[0])
             if ok:
-                log("    rotate 后复活", url.split(".")[0][-8:])
+                log("    rotate 后复活", short(url))
                 return True
             log("    rotate", i + 1, err[:50])
     # 第二招：新建候选，走网关复验（避开池里其它出口已用的 IP）
@@ -274,9 +294,9 @@ def try_replace(url, ids):
             dead_clients = [c[0] for c in ur_clients() if ekey(c[2]) == ekey(url) and not foreign(c[1])]
             if dead_clients:
                 ur_api("/network/remove-clients", {"client_ids": dead_clients})
-            log("    换新出口", new_url.split(".")[0][-8:], "→ 迁移", len(ids), "个号")
+            log("    换新出口", short(new_url), "→ 迁移", len(ids), "个号")
             return True
-        log("    候选未过网关", new_url.split(".")[0][-8:], err[:50])
+        log("    候选未过网关", short(new_url), err[:50])
         write_pool([u for u in read_pool() if u != new_url])
         ur_api("/network/remove-clients", {"client_ids": [cid]})
     # 第三招：把号挪到现有最闲出口（先从池里摘掉，避免又被选中）
@@ -289,7 +309,7 @@ def try_replace(url, ids):
     return False
 
 
-TOPUP_MARK = "/root/.pool_topup_fail"
+TOPUP_MARK = os.environ.get("POOL_HEAL_TOPUP_MARK", "/root/.pool_topup_fail")
 TOPUP_COOLDOWN = 3 * 3600  # 增补失败后的冷却：新建出口目前整批被上游判 not_available，
                           # 没冷却的话每轮 30 分钟都要建/删 20 条 client
 
@@ -333,9 +353,9 @@ def topup(by_exit):
     admin("/admin/api/accounts", {"action": "assign-proxy", "id": donor, "reassign": True})
     ok, err = probe_settled(donor)
     if ok:
-        log("  增补成功", new_url.split(".")[0][-8:])
+        log("  增补成功", short(new_url))
         return
-    log("  增补未过网关", new_url.split(".")[0][-8:], err[:50])
+    log("  增补未过网关", short(new_url), err[:50])
     write_pool([u for u in read_pool() if u != new_url])
     admin("/admin/api/accounts", {"action": "assign-proxy", "id": donor, "reassign": True})
     ur_api("/network/remove-clients", {"client_ids": [cid]})
@@ -415,37 +435,37 @@ def find_dead(pool, by_exit):
             res = list(ex.map(probe_account, ids))
         fails = [e for ok, e in res if not ok]
         if not fails:
-            log("  活", url.split(".")[0][-8:])
+            log("  活", short(url))
             alive += 1
             continue
                 # VPN 拒结是出口级的（2026-12-10 实测：同一条出口上两个号都回这句，
         # 别的出口上的号 200）；但它拿不到错误码，只能按文案认。
         if all(is_vpn_error(e) for e in fails):
             vpn.append(url)
-            log("  VPN 被拒（待定）", url.split(".")[0][-8:])
+            log("  VPN 被拒（待定）", short(url))
             continue
         if not all(any(k in e for k in EXIT_ERRORS) for e in fails):
-            log("  可疑（非出口错误，不动）", url.split(".")[0][-8:], fails[0][:60])
+            log("  可疑（非出口错误，不动）", short(url), fails[0][:60])
             continue
         if all(any(k in e for k in FALLBACK_ERRORS) for e in fails):
-            log("  直连兜底失败，等 20s 复探", url.split(".")[0][-8:])
+            log("  直连兜底失败，等 20s 复探", short(url))
             time.sleep(20)
             with ThreadPoolExecutor(max_workers=2) as ex:
                 res = list(ex.map(probe_account, ids))
             if all(ok for ok, _ in res):
-                log("  复探通过", url.split(".")[0][-8:])
+                log("  复探通过", short(url))
                 alive += 1
                 continue
         dead.append(url)
-        log("  死", url.split(".")[0][-8:], fails[0][:70])
+        log("  死", short(url), fails[0][:70])
     # 全池同时被判 VPN 多半是账号级封禁，此时 rotate / 换出口都是白花时间，
     # 所以只有至少一条别的出口活着（或池子里就这一条，不换就彻底没服务）时，
     # 才把 VPN 被拒的出口当死出口替换。
     if vpn and not vpn_to_replace(vpn, alive, len(pool)):
         for url in vpn:
-            log("  全池都被判 VPN，本轮不动", url.split(".")[0][-8:])
+            log("  全池都被判 VPN，本轮不动", short(url))
     for url in vpn_to_replace(vpn, alive, len(pool)):
-        log("  VPN 被拒→按死出口替换", url.split(".")[0][-8:])
+        log("  VPN 被拒→按死出口替换", short(url))
         dead.append(url)
     return dead
 
@@ -457,6 +477,9 @@ def selfcheck():
     assert ekey(a) != ekey(b)
     # 同一个出口的不同 scheme / 大小写必须归一（同 IP 被当新出口是 12-09 的真 bug）
     assert ekey("HTTPS://u:p@Host-A:7119") == ekey(a), ekey("HTTPS://u:p@Host-A:7119")
+    # 带认证的 socks5 池条目与账号里存的 host:port 必须归一（12-21 修的 5 条出口自愈盲区）
+    assert ekey("socks5://user:pass@204.143.92.30:5599") == ekey("204.143.92.30:5599")
+    assert "pass" not in short("socks5://user:pass@204.143.92.30:5599"), short("socks5://user:pass@204.143.92.30:5599")
 
     msg = "DeepAI is not available with a VPN"  # 线上原句：带空格、无错误码
     assert is_vpn_error(msg)
@@ -496,7 +519,7 @@ def main():
                 log("警告：全部出口都被判死，本轮只处理头两条，人工介入")
             for url in dead[:MAX_REPLACE]:
                 ids = by_exit.get(ekey(url)) or []
-                log("  处理", url.split(".")[0][-8:], "号", len(ids))
+                log("  处理", short(url), "号", len(ids))
                 if not ids:
                     # 无主死出口：直接从池里摘掉并删 UR client
                     write_pool([u for u in read_pool() if ekey(u) != ekey(url)])

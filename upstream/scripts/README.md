@@ -21,10 +21,10 @@
 | --- | --- | --- | --- |
 | `release.sh` | POSIX `sh` + Go（可选 `gh`） | 校验 `vX.X.X` 版本格式、清理旧产物、交叉编译多平台二进制，按需通过 `gh` 发布 GitHub Release | `sh scripts/release.sh v0.1.32` / `sh scripts/release.sh v0.1.32 --publish` |
 | `deploy-altare.sh` | POSIX `sh` + `altr` + `gh` | **现行生产**：Altare Docker App 换镜像 tag（vX.Y.Z）→ 等 live → `/healthz` 版本门禁；回滚就用上一个 tag 再跑一遍 | `sh scripts/deploy-altare.sh v0.3.8` |
-| `deploy-vm.sh` | POSIX `sh` + Tailnet SSH | **已停用**（liziai 真 VM + systemd + 二进制，2026-12-14 切 Altare 后清数据）；留作历史参考 | — |
+| `deploy-vm.sh` | POSIX `sh` + Tailnet SSH | **已停用**（liziai 真 VM + systemd + 二进制，2026-12-14 切 Altare 后清数据；2026-12-19 旧 VM 的 poolheal timer/残留已清理）；留作历史参考 | — |
 | `deploy.sh` | POSIX `sh` + Docker | 单机构建 / 打不可变 tag / 启动容器 / 等待 `/healthz` 就绪；指定 `DEEPAI2API_IMAGE` 可直接回滚到旧镜像 | `sh scripts/deploy.sh v0.1.32` |
 | `deploy-workstation.sh` | POSIX `sh` + Docker | 线上工作站拉取 GHCR 多架构镜像并热切换容器（免二进制拷贝） | `sh scripts/deploy-workstation.sh <tag>` |
-| `pool-heal.py` | Python 3（部署在 VM 上，systemd timer 每 30 分钟） | 出口池自愈：用网关自身路径（单号 checkin）判定死出口 → `rotate-exit` 复活 / 新建候选 / 挪号，改 `PROXY_POOL_FILE` 热重载，不重启服务。VPN 被拒（文案里没错误码）按出口级判死，但全池同时被拒时不动 | `python3 scripts/pool-heal.py`（`POOL_TARGET` 可调目标出口数） |
+| `pool-heal.py` | Python 3 + curl（容器入口后台循环每 30 分钟；旧 VM 的 systemd timer 兼容） | 出口池自愈：用网关自身路径（单号 checkin）判定死出口 → `rotate-exit` 复活 / 新建候选 / 挪号，改 `PROXY_POOL_FILE` 热重载，不重启服务。容器内读取 `DEEPAI2API_ADMIN_PASSWORD`、`UR_API_KEY`、`PROXY_POOL_FILE`（无 `/root/.sk` 时跳过 curl 预筛，交给网关复验）；VPN 被拒（文案里没错误码）按出口级判死，但全池同时被拒时不动 | `python3 scripts/pool-heal.py`（`POOL_TARGET` 可调目标出口数） |
 
 ---
 
@@ -37,4 +37,5 @@
 | `cache-hit.mjs` | Node.js | 缓存命中率下钻分析：按模型 / 端点 / 小时 / 密钥拆解 `cached_tokens / prompt_tokens` | `ADMIN_PW=... node scripts/cache-hit.mjs` |
 | `prefix-churn.mjs` | Node.js | 前缀抖动体检：按 `affinity` 分组检查 `prefix` 指纹稳定性，区分客户端重写前缀与换号/TTL 过期 | `ADMIN_PW=... node scripts/prefix-churn.mjs` |
 | `measure-startup.py` | Python 3 | 测量进程启动到 `/health` 可服务的耗时（含上游不可达场景回归） | `python scripts/measure-startup.py <binary> <port> <dataPath>` |
+| `audit.py` | Python 3（stdlib） | 生产审计快照 + 机检不变量 + 跨快照对账（`evidence/`，gitignored）：抓 healthz/overview/settings/accounts/models/logs/metrics，检查 /metrics 自洽、outcome 与 stats/日志增量相等、body-cap / model_not_found / idle 分布；有 FAIL 退出码 1 | `ADMIN_PW=… GATEWAY_KEY=… python scripts/audit.py [--prev evidence/<上次>]` |
 | `console-e2e.mjs` | Node.js + 无头 Chrome（CDP） | 驱动无头 Chrome 验证控制台真实交互（零 JS 异常、账号表渲染、菜单弹出、表头排序、`?lang=en` 切换） | `BASE=http://127.0.0.1:10087 ADMIN_PW=... node scripts/console-e2e.mjs` |

@@ -41,7 +41,18 @@
 - 浏览器登录入池时按轮询自动分配一个出口；存量账号可随时补绑：
   `POST /admin/api/accounts {"action":"assign-proxy"}`
   （默认只补空值；`"reassign":true` 覆盖、`"clear":true` 回滚；
-  可用 `"id"` 或 `"group"` 限定范围）；
+  可用 `"id"` 或 `"group"` 限定范围；`"proxy":"http://…"` 直接指定池内目标出口，
+  用于把单个号从慢出口挪走）；
+- 容器部署（Altare Docker App）的定时自愈：镜像内置 `scripts/pool-heal.py`，入口脚本在
+  `PROXY_POOL_FILE` 与 `UR_API_KEY` 都配置时启动后台循环（代替旧 VM 的 systemd timer），
+  每 30 分钟判死 / rotate / 增补，只原子改写 `PROXY_POOL_FILE`（mtime 热重载，不重启网关）；
+  首次启动可用 `PROXY_POOL` 播种池文件，网关启动前会 unset `PROXY_POOL`；`POOL_TARGET`
+  控制目标出口数下限（当前线上 8，池文件现有 13 条出口）；旧 VM 的 systemd timer 与 `/root/pool_heal.py*`、`/root/.urkey`、
+  `/root/.sk`、`/root/.skm` 等残留已于 2026-12-19 清理；
+- **选号计划**（v0.3.12 / v0.3.13）：排序由纯函数 `pool.PlanOrder`（失败数升序 + 游标轮询，
+  额度档优先、零余额免费兜底）给出；`pool.PlanRoute` 把「同号重试 > 会话粘性 > 常规轮询
+  （先避开冷却出口，全部冷却才兜底）」合成唯一候选表（理由 `retry_same` / `sticky` /
+  `quota` / `fallback`，可单测、可回放），`poolsvc.Route` 按计划顺序占用在途槽位；
 - 推理侧按账号绑定的代理调用上游（`Server.clientFor`），管理接口只展示
   `host:port`，不泄露代理凭据；
 - 多样化出口有价值：每日免费 Theos 是**按网络（出口 IP）限额**发放的

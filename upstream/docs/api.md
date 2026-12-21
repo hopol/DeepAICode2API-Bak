@@ -24,6 +24,21 @@
 | POST | `/v1/messages` | 流式 / 非流式，支持 `tool_use`、`thinking`、图片 |
 | POST | `/v1/messages/count_tokens` | 本地估算（上游不提供） |
 
+#### 流式错误语义（提交点）
+
+所有流式接口（`/v1/chat/completions`、`/v1/messages`、`/v1/responses`）遵守同一条规则：
+**网关向客户端写出第一字节就是提交点**（SSE 响应头惰性提交，见 `stream_session.go`）。
+
+- 提交**之前**失败（上游 200 但首帧前就 EOF / 空闲超时、序列化失败等）：按协议回标准 HTTP
+  错误信封，状态码来自 `policyFor`（如 502 / 504 / 429），客户端可以按状态码重试；
+- 提交**之后**失败（流已开始时上游断流 / 空闲超时）：HTTP 状态已固定 200，只能在流内收尾——
+  OpenAI 流发 `data: {"error":{...}}` + `data: [DONE]`；Anthropic 流发 `event: error`
+  （终止事件，不再补 `message_delta` / `message_stop`）；Responses 流发 `event: error` 且
+  载荷为 `{"type":"error","message":…}`（透传与合成两条路径一致）；
+- 空成功流也会建立 SSE 响应（OpenAI 补 `[DONE]`）；Anthropic 的 `message_start`、Responses
+  合成路径的 `response.created` 都在收到首个上游 chunk（或干净结束）时才发出，因此首帧前故障
+  不会伪装成 200 的流内错误。
+
 #### 上下文契约：`/v1/responses` 服务端历史暂存（链式续接）
 
 三套协议中，`/v1/chat/completions` 与 `/v1/messages` 仍按「调用方每轮发完整历史」工作
@@ -50,7 +65,8 @@
     - **请求体字节闸门**：`DEEPAI2API_CONTEXT_BODY_BYTES`（默认 `196608`，`0`/负数关闭）。
       `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 全部生效，默认处置
       `body_cap_mode=reject`：超限直接回 400 `invalid_request_error`（带字节数 / 上限 /
-      压缩提示），不再把已知会被截断的请求送上游。控制台仍可改回 `warn`（只记
+      压缩提示，`error.code` 为 OpenAI 标准值 `context_length_exceeded`，让客户端触发
+      自动压缩而不是盲重试），不再把已知会被截断的请求送上游。控制台仍可改回 `warn`（只记
       `body_near_cap` + WARN，阈值 90%）。
     - 网关重放时若超过有效窗口，先由网关裁剪并在 input 留下「中间历史已省略」标记，
       也不让上游偷偷砍历史。
@@ -100,7 +116,7 @@ Claude Code 只需：
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:10087
 export ANTHROPIC_API_KEY=sk-...        # 网关密钥；未签发时可留空
-export ANTHROPIC_MODEL=glm-5.3-flash
+export ANTHROPIC_MODEL=nemotron-3.5-lightning-free
 ```
 
 ### DeepAI 原生能力扩展
@@ -164,7 +180,8 @@ curl -s -H "X-Admin-Password: $DEEPAI2API_ADMIN_PASSWORD"      'http://127.0.0.1
 | --- | --- |
 | `canary_ok` | 最近一次自检是否走通整条链路 |
 | `canary_age_sec` | 距今秒数；`0` = 启动后还没跑过（首轮延后 45s） |
-| `canary_model` | 本次用的免费模型（默认 `glm-5.3-flash`） |
+| `canary_model` | 本次自检用的模型（默认取目录默认模型，当前 `nemotron-3.5-lightning-free`） |
+| `models_unavailable` | 被上游明确判 `model_not_found` 的模型 ID 列表（10 分钟时效）：连续 2 次失败进入，成功一次清除；`default_model` 会跳过它们自动降级（v0.3.12） |
 | `canary_error` | 失败原因；`skipped: …` 表示本次不计结论（池忙 / 没账号 / **出口预检未通过走了直连**——
 直连撞 DNS 污染必超时，那不是上游结论），结论保留上一次 |
 

@@ -693,3 +693,345 @@ DeepSeek 托管 harness 因此可动态吃目录里带 `harness` 的模型（不
 `scripts/models-diff.py` 改按 `catalog_context_window` 比对（v0.3.9 起 `context_window` 是网关裁剪后的 40000）；
 上游实测 9 / 10 放行、11 返 426；线上导出 33 条四列零漂移（无模型增减），`docs/models.md` 刷新导出日期。
 测试跟口径（`client_test.go` 车道断言 10、`lane_test.go` 下一档改 11、`protocol_fixes_test.go` 漂移改 11）。
+
+## 133. 2026-12-18 线上深度扫描后的七项优化 + 上游目录大改（v0.3.11）
+
+**扫描口径**：线上 `/admin/api/logs` 尾部 5881 条（2026-12-18 01:17–07:55 UTC，6h38m）+
+`/metrics` + `/healthz` + `/admin/api/{accounts,stats,settings}`。
+
+**发现的三个失血点**：
+- 400 body-cap 拒绝 392 条（6.7%）：全部 >196608 字节（最小 196643、p50 363,697、最大 3.85 MB），
+  其中 **93 条（24%）** 是同一请求体的重复重试 —— 因为错误信封的 `error.code` 是数字 400，
+  OpenAI 兼容客户端不认，只能盲重试；`Codex Desktop` 101 次请求 1% 成功、
+  `deepseek-harness rc.3` 43%、`opencode cli` 79%。
+- 5xx 377 条（6.4%）：其中 **251 条 `上游响应空闲超时（2m0s 无数据）`**、121 条 `unexpected EOF`、
+  4 条 600s `context deadline`、3 条上游 h2 `INTERNAL_ERROR`；**deepseek-v4.1-flash 占 357/379（94%）**。
+  单客户端 `muse-jarvisai-client/1.0` 262 次请求仅 7% 成功（241 次 502，全是 `/v1/responses` + 单条短消息）。
+  该模型成功请求 p99 = **118.5s**，紧贴 120s 阈值 —— 流式首字节误用了 `stream_idle_sec`。
+- 缓存/出口：切号后前缀缓存命中 71% → 45%（140/1656 次轮次切号，29% 的 affinity 跨过账号）；
+  出口 `8001` 5xx 4.0% vs `8004` 1.8%（主要来自 `lilimingming2233` 5.2%）。
+
+**改动（v0.3.11）**：
+1. **标准错误码**（`internal/httpx/response.go` `WriteErrCode`、`bodycap.go`、`upstream.go`、
+   `anthropic.go` `writeAnthropicErrCode`）：三套协议的 body-cap 400 都带
+   `error.code = "context_length_exceeded"`，让客户端触发自带压缩而不是盲重试；
+   HTTP 400 与文案不变。
+2. **流式首字节预算与帧间空闲拆开**（`upstream.go holdResponseBody`）：首字节统一用
+   `first_byte_sec`（默认 300s，原只对非流式生效），拿到首字节后仍按 `stream_idle_sec`（120s）
+   判帧间空闲；`idle.go` 注释同步。
+4. **output_len 计入工具调用**（`request.go chatToolCallsLen`、`responses.go` `function_call`
+   / `function_call_arguments.delta`、`anthropic.go` 流式 `ToolCall`、`gateway.AnthropicTextLen`
+   `tool_use`）：此前 29% 的 200 记录 `output_len=0`（其中 1454/1470 条 `tokens_out>0`）。
+5. **粘性号 409 先等再同号重试**（`upstream.go` `actWaitCapacity` + `stickyBusyWait=2s`）：
+   绑定号返回 `session_busy` 时等 ≤2s 同号重试一次（每号每轮一次），失败再换号，
+   避免一次换号丢掉整个前缀缓存。
+6. **`assign-proxy` 支持指定目标出口**（`admin_actions.go`：`"proxy":"http://…"`，必须在池内）：
+   线上把 `lilimingming2233`（`f784dc3dae39ba98`）从 8001 挪到 8004，池分布 2/3/3/4。
+7. **运维项**：`/admin/api/version` 遇 api.github.com 403/429 退回 github.com
+   `releases/latest` 302 取 tag（`updateMirrorURL`），失败结果只缓存 60s（原 6h）；
+   `body_near_cap` WARN 限频 30s（`nearCapAllowed`，字段仍逐条记）；线上设置
+   `log_keep` 500→3000、`request_timeout_sec` 600→300（6.6h 内成功请求最长 195.6s，
+   4 条 504 全部落在 600s）。
+8. **文档同步**：`docs/models.md` 按 12-18 线上导出刷新；README 示例改用免费默认模型。
+
+**同轮上游目录大改（重启后刷新自动发现，12-18）**：
+- 33 → **35 条**：新增 `beam-contributor`、`nemotron-3.5-lightning-free`（新 `default`，
+  免费，纯文本，max_tokens 65000）、`subq-savant-1.4`；下线 `deepseek-v4.1-flash-1214`。
+- **免费从 11 个缩到 4 个**（`beam-contributor` / `glyph-cluster` / `nemotron-3.5-lightning-free`
+  / `subq-savant-1.4`）；`deepseek-v4.1-flash` / `glm-5.3-flash` / `muse-ember` / `qwen-4-35b-a3b`
+  → 0.1 Theos，`gpt-6-luna` / `inkling-2-mini` / `mimo-2.6-flash` / `minimax-m3.1-flash` → 0.2，
+  `claude-haiku-5-5` / `deepai-cyber` → 0.3；`muse-ember` 标称上下文 1,048,576 → 320,000。
+- 网关不用改代码：`requireQuota` 按 `theosPerRequest > 0` 自动把原免费模型当付费选号
+  （负余额的 2 个号自动被排除）。代码内 `DefaultModel` 兜底与 13 个内置别名仍指
+  `glm-5.3-flash`（现为 0.1 Theos），已在 `docs/models.md` 注明。
+
+**上线与验证**：commit `407a9bc` → tag `v0.3.11` → image.yml → `altr docker set`
+→ `/healthz` `version=v0.3.11 / ready=12 / degraded=0 / canary_ok=true / models=35 /
+default_model=nemotron-3.5-lightning-free / lane 10 / drift 0`；三套路由 curl 实测 400 均带
+`context_length_exceeded`；`/admin/api/version` 恢复返回（回退路径生效）；`go test ./...` 全绿。
+
+**压测**（线上 `scripts/ab-load.mjs`，`MODEL=glm-5.3-flash` 非流式 `max_tokens=16`；
+注意该模型此刻已转 0.1 Theos）：
+
+| CONC | TOTAL | 200 | 429/5xx | p50 | p95 | p99 | 墙钟 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 16 | 16 | 0 | 2.73s | 4.16s | 4.16s | 6.7s |
+| 12 | 24 | 24 | 0 | 2.85s | 3.07s | 3.08s | 6.0s |
+| 16 | 32 | 32 | 0 | 3.35s | 6.36s | 6.53s | 10.6s |
+
+压测后 `/healthz` 仍 `status=ok / ready=12 / degraded=0 / canary_ok=true`。
+
+
+## 134. 2026-12-18 深入重构：单一结果事实流 / 统一错误策略 / 纯函数选号规划 / 模型可用性事实（v0.3.12）
+
+**出发点**：前两轮线上扫描暴露的不是「缺功能」，而是概念与事实漂移 —— 统计/日志/指标各写一套、
+错误分类散在四处、目录把不可用模型树为默认、扫描结论只在对话里。本轮按「更深入不更大」做减法式
+重构，四个不变量 + 一条可复跑的证据管线，**零新增端点 / 依赖 / 配置项**。
+
+**① 单一结果事实流（可机检对账）**
+- `store.OutcomeFailed(e)` 成为「失败」的唯一口径（499 不计失败）；`Store.Record` 使用它。
+- `observe.Metrics` 新增 outcome 计数并导出 `gateway_outcomes_total{class="ok|failed|client_gone"}`；
+  `server.recordOutcome` 成为唯一写入点（同一处更新 metrics 与 Store.Stats/日志）。
+- 修掉审计脚本抓出的 `/metrics` 真 bug：按端点直方图的 `_sum/_count` 漏了 label，与全局
+  无标签 series 重名不同值（Prometheus 抓取会报重复样本）——`appendHistogram` 补 label。
+- 测试：`TestOutcomeFailed`、`TestOutcomeCountersReconcileWithStatsAndLogs`、
+  `TestPrometheusEndpointHistogramLabels`。
+
+**② 错误策略单源**
+- `upstream_policy.go` 新增 `failurePolicy` / `policyFor(err)`：`StatusOf`（日志状态）、
+  OpenAI 信封、Anthropic 信封、`classifyUpstreamError` + `sameAccountRetryable`（重试动作）、
+  raw JSON 透传、body-cap 标准错误码全部派生自同一份分类；Anthropic 侧 `context deadline`
+  由 502 统一为 504（与 OpenAI / 日志状态一致）。测试 `TestPolicyForIsSingleSource`。
+- 未做：4 条流式写入器合并成一个「提交点状态机」。现状的边界（`openModel` 拿到
+  resp 之前才重试、之后只能按协议收尾）保持不变，本轮不重写流式管线（避免变大）。
+
+**③ 纯函数选号规划**
+- `pool.PlanOrder(accounts, group, prefer, skip, requireQuota, cursor)`：稳定、可解释
+  （reason=preferred / quota / fallback）、可回放的候选序列；`Scheduler.PickFilteredFor`
+  改由它驱动（与历史「失败最少 + 轮询」「额度档优先、免费兜底」逐条等价）。测试 `TestPlanOrderExplainsReasons`。
+
+**④ 上游能力事实（目录 ≠ 事实）**
+- `modelhealth.go`：上游 `400 model_not_found`（含 "not available on this endpoint" 文案）
+  记为带时效事实：5 分钟内连续 2 次 → 10 分钟不可用，成功一次即清除。
+- `defaultModelID` / `canaryModel` 自动跳过不可用模型（退到目录第一个可用免费模型），
+  `/healthz` 新增 `models_unavailable`，`default_model` 改走 `defaultModelID()`（与路由/控制台同源）。
+- 由两次真实事件驱动：`nemotron-3.5-lightning-free`（default）24/90 次 `model_not_found`、
+  `subq-savant-1.4` 确定性不可用。测试 `TestModelAvailTwoFailsThenUnavailable`、`TestModelNotFoundDegradesDefault`。
+
+**⑤ 证据管线**
+- 新增 `scripts/audit.py`：抓原始素材（healthz / overview / settings / accounts / models /
+  logs / metrics / v1models）到 `evidence/`（gitignored），输出 `summary.json` 并机检：
+  metrics 自洽、healthz 一致性、outcome 与 stats/日志的跨快照增量对账（`--prev`）。
+
+**验证（本机 + 线上）**
+- `go test ./...`、`go vet ./...`、`scripts/lint.sh --no-test`、`scripts/coverage-gate.sh` 全绿。
+- 基线快照（v0.3.11）：`metrics.classes==dur_count` **FAIL**（正是上面那个 label bug，可复现）、
+  缺 outcome 计数；logs 顶部错误 body_cap 93 / model_not_found 27 / idle_2m 23。
+- 部署 v0.3.12（tag `v0.3.12`，镜像 digest `sha256:6ffee4b7…`）后：`/healthz`
+  `version=v0.3.12 / status=ok / ready=12 / canary_ok=true / models_unavailable=[]`；
+  三处 `/metrics` 输出改为带 label 的 `_count{endpoint=…}`。
+- 线上对账（S1 → 压测 → S2 `--prev`）：`reconcile.total PASS（Δoutcomes=48 = Δstats=48 = Δlogs=48）`、
+  `reconcile.failed PASS（0=0=0）`、`metrics.classes==dur_count PASS（80=80）`，
+  `checks: 10 FAIL=0 WARN=2`（WARN 均为存量：model_not_found 27、body_cap 重复 25）。
+- 压测（`scripts/ab-load.mjs`，glm-5.3-flash 非流式）：CONC=8/TOTAL=16 → 16/16 200（p95 8.6s）；
+  CONC=12/TOTAL=24 → 24/24 200（p95 5.6s）。
+- 同轮上游目录 35 → **34**：`subq-savant-1.4`（上线即 400 `model_not_found`）被上游下线，
+  `docs/models.md` 已刷新（免费 4 → 3）。
+
+**附注（部署过程）**：Altare 团队 app 接口在 18 日傍晚一度全量 403（`whoami`/`teams`/`dns` 正常，
+`apps`/`docker`/`servers` 403），`altr login` 刷新 token 后仍 403，稍后自行恢复；`deploy-altare.sh`
+在 403 期间曾超时，恢复后手工 `altr docker set --tag v0.3.12` + `/healthz` 版本门禁通过。
+
+
+## 135. 2026-12-18 续深化：流式提交点状态机 + 选号计划并入 sticky/同号重试/出口冷却（v0.3.13）
+
+**① 4 条流式写入器合并为提交点状态机**（`internal/server/stream_session.go`）
+- 规则收成一条：**向客户端写出第一字节 = 提交点**。
+  - 提交前出错（上游 200 但首帧前 EOF/空闲超时、序列化失败等）→ 按协议回标准 HTTP 错误信封
+    （`policyFor` 决定状态码/type），客户端仍能按状态码重试；
+  - 提交后出错 → HTTP 状态已固定 200，按协议发流内 error 事件
+    （OpenAI：error 帧 + `[DONE]`；Anthropic：终止 `event: error`，不再补 `message_delta/stop`；
+    Responses 两条路径统一 `event: error` 且载荷带 `type:"error"`）；
+  - 正常结束 → 补终止帧（OpenAI `[DONE]`）+ 记一次 `rl.done`。
+- `streamChat` / `streamAnthropic` / `passthroughResponses` 流式分支 / `streamResponsesAsChat`
+  全部改用 `streamSession`；SSE 响应头改为**惰性提交**（第一次真正写数据时才 `newSSEWriter`），
+  Anthropic 的 `message_start` 与 Responses 的 `response.created` 也延后到首个上游 chunk
+  （或干净结束）才发 —— 首帧前的故障不再伪装成 200 的流内错误。
+- 测试：`TestStreamSessionCommitPoint`（三种协议 × 提交前/后 + 空成功流）、
+  `TestStreamPreCommitErrorBecomesHTTPError`（假上游 200 后首帧前断连 → 502 信封）、
+  `TestStreamPostCommitErrorKeepsSSE`（首帧后断连 → 200 SSE + error 帧）。
+
+**② 选号计划并入 sticky / 同号重试 / 出口冷却**（`internal/pool/pool.go`、`store`、`poolsvc`、`server/upstream.go`）
+- `pool.PlanRoute(accounts, RoutePlan{Group, Sticky, RetrySame, AvoidCooling, RequireQuota, Cursor})`
+  是唯一的路由计划（纯函数）：`retry_same`（优先、忽略冷却）→ `sticky`（被冷却排除则不在此档）
+  → 常规轮询（`PlanOrder`：quota → fallback 档，失败数升序 + 游标轮询；先排除冷却出口，
+  若会清空候选则放开冷却兜底）。
+- `store.RouteCandidates` 在锁内读取游标生成计划、`AdvanceCursor` 仅在常规轮询命中后推进；
+  `poolsvc.Route` 按计划顺序 `Acquire` 槽位并返回理由；`Pick`/`PickAvoidingFor` 委托给 `Route`，
+  `openModel` 直接消费 `pool.RoutePlan{Sticky: s.Pool.StickyAccount(affinity), RetrySame, AvoidCooling, RequireQuota}`，
+  不再在 handler/upstream 里各自判断粘性与冷却。
+- 测试：`TestPlanRouteOrderAndFallback`、`TestRouteExplainsReasonAndRespectsBusy`；既有
+  `PickAvoiding*` 回归用例全部原样通过（行为等价）。
+
+**③ 审计脚本对账在并发流量下的收敛**
+- `scripts/audit.py` 的 `--prev` 增量对账改为「重抓 metrics/stats/logs 三元组直到三处增量一致
+  （最多 8 次、间隔 0.5s）」——线上有并发请求时单次抓取会错开 1 条（实测 v0.3.13 S2 第一次
+  Δoutcomes=41 vs Δstats=40）。
+
+**验证**
+- 本地：`go test ./...`、`go vet ./...`、`scripts/lint.sh --no-test`、`scripts/coverage-gate.sh`、
+  `ruff check scripts/audit.py` 全绿。
+- 部署 v0.3.13（tag `v0.3.13`，镜像 digest `sha256:59c344ba…`）：`/healthz`
+  `version=v0.3.13 / status=ok / ready=12 / canary_ok=true / models=35 / models_unavailable=[]`。
+- 压测（`scripts/ab-load.mjs`，glm-5.3-flash）：CONC=8/TOTAL=16 → 16/16 200（p95 4.6s）；
+  CONC=12/TOTAL=24 → 24/24 200（p95 4.7s）。
+- 线上对账（S1 → 压测 → S2 `--prev`）：`checks: 10 FAIL=0 WARN=2`，
+  `reconcile.total PASS（Δoutcomes=43 = Δstats=43 = Δlogs=43）`、`reconcile.failed PASS（0=0=0）`、
+  `metrics.classes==dur_count PASS（70=70）`；WARN 仍是存量 model_not_found 27 / body_cap 重复 25。
+- 上游目录同轮 34 → 35（`subq-savant-1.4` 重新上架），`docs/models.md` 已刷新（4 免费 / 31 付费）。
+
+## 136. 2026-12-18 PR #17 移植：theos_exhausted 不再拦免费模型（v0.3.14）
+
+**来源**：PR #17 `fix(pool): 免费模型不再被 theos_exhausted 账号拦截`（作者 dimorbit）。
+原 PR 基于 v0.3.9，与 v0.3.12/v0.3.13 的规划器重构（`PlanOrder`/`PlanRoute`/`poolsvc.Route`）
+冲突（`internal/pool/pool.go`），本轮按新结构移植并保留其两个修正点。
+
+**问题**：上游 `theos_exhausted`（403，网关记成 `QuotaUntil`）只影响计量模型；免费模型
+（`theosPerRequest=0`）不受影响。但旧 `Eligible` 无条件排除 `QuotaUntil` 未到期的账号，
+一旦全部账号被标记，免费模型会在本地直接 502「全部账号均不可用」而不打上游。
+
+**改动**
+- `pool.Scheduler.EligibleForQuota(a, group, requireQuota)`：付费（`requireQuota=true`）保留
+  `QuotaUntil` 避让；免费（`false`）忽略 `QuotaUntil`。`Eligible` 保持严格口径
+  （粘性/PreferredAccount 等）。
+- `pool.PlanOrder`：首轮仍严格（先用「未耗尽 + 有余额」账号）；免费模型的 fallback 档
+  改按 `EligibleForQuota(a, group, false)` 取候选，忽略 `QuotaUntil`；付费模型无 fallback 档。
+- `HasEligibleFor` 改用同一谓词（与选号同口径，「全忙」与「没号」不再打架）。
+- `poolsvc.markResult` 成功时**不再清 `QuotaUntil`**：免费模型在耗尽号上成功不应抹掉付费
+  模型的避让标记（否则下一个付费请求再撞 403）；标记随 `refresh_at` 过期 / `ClearQuotaExhausted` 清。
+- 粘性/同号重试沿用严格口径（耗尽号不做首选，但免费模型仍可在旋转兜底档命中）。
+
+**验证（用线上池两个负额度账号的真实数据）**
+- 线上号池：`pwvjkhiq1hwz`（`c142913a50f12af3`，balance `-0.04773`）与
+  `zupxzenogljb`（`f4c3e26c8cc7ab1b`，balance `-15.81422`），`refresh_at` 均在未来
+  （`HasQuota=false`），`status=ok`。
+- 新增服务端集成测试 `TestQuotaExhaustedAccountsUsingLivePoolData`：以这两个账号的真实
+  记录（ID/名称/负余额/refresh_at）+ `QuotaUntil` 未到期构造号池，接假上游：
+  - 付费模型（`paid-chat`）请求 → 非 200（本地 502「全部账号均不可用」），上游调用 **0 次**（避让生效）；
+  - 免费模型（`free-chat`）请求 → **200**，上游调用 1 次（兜底档命中，PR #17 修复生效）。
+- 规划器单测 `TestQuotaExhaustedStillPickableForFreeModels`（`PickFilteredFor` / `PlanOrder` /
+  `PlanRoute` / `HasEligibleFor` 四个入口同口径）与 `TestMarkAccountSuccessKeepsQuotaUntil`。
+- 线上观察：最近 1500 条请求日志（12:13–14:32 UTC）这两个负余额账号被选中 0 次 ——
+  付费模型按 `HasQuota` 避开它们（当前线上流量几乎全是转付费的模型），符合预期；两号
+  `status=ok`，未被标 error。
+- 回归：`go test ./...`、`go vet ./...`、`scripts/lint.sh --no-test`、`scripts/coverage-gate.sh` 全绿。
+
+## 137. 2026-12-19 例行扫描 + 上游目录摇摆 + v0.3.14 上线 + body cap 188 KB
+
+**客户端**：`downloads.deepai.org/deepai-code/releases/latest.yml` 仍是 **0.3.60**
+（`releaseDate` 2026-12-15T03:36:36Z，x64 `843,110,552 B` / `sha512 Z+7NQAFb…`、arm64
+`813,817,608 B` / `FR2mh+hU…`，与条目 132 逐字节一致）→ 零变更；代码 `AppVersion 0.3.60` /
+`LaneVersion 10` 已对齐，无需同步。
+
+**线上扫描（12-18 22:38Z → 12-19 02:03Z 最近 2000 条日志 + 24h）**
+- `/healthz`：`ready 12 / degraded 0 / blocked 0 / lane 10=10 / models 35 / encrypted /
+  canary_ok=true`；`scripts/audit.py` 7 PASS / 1 WARN（`model_not_found` 2 条）。
+- 24h access 19559 条：200×15319、**400×899**、404×4、502×2、408×1、401×1。
+- 窗口内 200×1950 / 400×46 / 502×3 / 499×1：400 里 44 条 `body_cap`（197–210 KB > 196608）、
+  2 条上游 `model_not_found`（`nemotron-3.5-lightning-free`，23:40:20Z 两个账号各一次）；
+  3 条 502 + 1 条 499 全是 `glyph-cluster` 在 192–194 KB 上的流式请求（2 条「上游响应
+  空闲超时（2m0s 无数据）」、1 条 `unexpected EOF`、1 条客户端取消）。
+- 号池：12 账号全 `ok`；2 个负余额（`pwvjkhiq1hwz` −0.05、`zupxzenogljb` −15.81），其余 10 个
+  31–50 Theos；4 条出口 8001–8004，`isp.oxylabs.io:8002` 被 WAF/VPN 冷却 1 次已恢复；
+  签到阻塞推理 6 次/24h（`laoda0226` 一次 10s 超时、`migueladorno236` 2.0–2.6s ×4，p95=1s）。
+- 404×4：某 OpenAI 兼容 UI 探测 `/v1/me`、`/v1/dashboard/billing/subscription`、
+  `/v1/dashboard/billing/usage`、`/me`（未加 stub，按需再说）。
+- canary：`nemotron-3.5-lightning-free` 24h 内 7 次 `not available on this endpoint`
+  （10:11 / 10:26 / 11:41 / 11:56 / 13:12 / 14:17 / 21:34Z，每对后自行 `recovered`）；
+  因不可用事实窗口 5m/2 次而 canary 15m 一次，canary 自身永远凑不够 2 次、不会触发降级
+  （只有真实请求会）—— 属设计预期，但 `/healthz.canary_ok` 会跟着上游摆动。
+
+**上游目录摇摆（新观察）**
+- 02:03:43Z 一次后台目录刷新拿到的是「9 个 flash 模型（`glm-5.3-flash` / `gpt-6-luna` /
+  `claude-haiku-5-5` / `deepseek-v4.1-flash` / `qwen-4-35b-a3b` / `minimax-m3.1-flash` /
+  `muse-ember` / `mimo-2.6-flash` / `inkling-2-mini`）改回免费、免费 4 → **13** / 付费 22、
+  默认 `glm-5.3-flash`、顺序改为免费块在前、`deepseek-v4.1-flash-fast` 改名
+  `DeepSeek V4.1 Flash 1214 Ultrafast`」，实测 `glm-5.3-flash` 请求 200（临时 key 打完即删）。
+- 但 02:10:12Z（v0.3.13 重启）与 02:18:36Z（v0.3.14 重启）两次拉取又都是「4 免费 / 31 付费、
+  默认 `nemotron-3.5-lightning-free`」。同一网关、同一 `probeAccount` 路径 → 是上游侧
+  目录灰度/摇摆，不是网关解析问题。
+- 结论：**`docs/models.md` 不改**（仍以稳定的 4 免费 / 31 付费、默认 nemotron 为准），
+  摇摆现象写进 `docs/limitations.md`；网关不做硬编码，目录一变 `theosPerRequest > 0`
+  自动决定 `requireQuota`（付费避让 / 免费仍可调度）。
+
+**v0.3.14 上线（修正一次「tag 已改但镜像未拉」）**
+- `altr docker info` 显示 tag 已是 `v0.3.14`、但 digest 仍是 v0.3.13 的 `59c344ba…`，
+  `latestDigest = 0d147ae…`、`updateAvailable=true`，`/healthz.version = v0.3.13`；
+  根因：`deploy-altare.sh v0.3.14` 先前只 `altr docker set --tag v0.3.14`，平台侧 tag
+  已相同就不再拉新镜像，版本门禁超时（5 分钟）。
+- 处置：`altr docker redeploy deepaicode2api` → 6 轮轮询后 `/healthz.version = v0.3.14`，
+  digest `0d147ae23ce7…`、`updateAvailable=false`、`deployedAt 2026-12-19T02:18:32Z`。
+- 教训（已改脚本）：`scripts/deploy-altare.sh` 在 `altr docker set --tag` 之后加了一步 ——
+  `altr docker info --json` 的 `updateAvailable=true` 时显式 `altr docker redeploy`；
+  改完重跑一次 `deploy-altare.sh v0.3.14` 全流程 40s 完成、`/healthz.version=v0.3.14`、
+  重启后 `context_body_bytes` 仍为 192512（设置落盘在 /data）。
+
+**body cap 调到 188 KB**
+- `POST /admin/api/settings {"context_body_bytes":192512}`（188 × 1024）→ 回读 `192512`，
+  `body_cap_mode` 仍为 `reject`。代码默认仍为 `196608`（`store.DefaultContextBodyBytes`），
+  只在线调整；`docs/limitations.md` 写明两者。
+- 依据：24h `body_cap` 400 共 899 条（4.6%），窗口内 197–210 KB 占 2.3%；同时 3 条 192–194 KB 的
+  `glyph-cluster` 没被拒、流式 2 分钟无数据后 502 —— 下调 4 KB 把「贴着上限拖死」变成
+  「立刻 400 让客户端压缩」（400 文案已带压缩提示）。
+
+**文档**
+- `docs/limitations.md`：模型可用性/目录摇摆说明 + body cap 线上值 192512。
+- `docs/changes.md`：索引表加 v0.3.14（部署）137 + 条目列表。
+
+## 138. 2026-12-19 容器内出口池自愈循环 + PROXY_POOL_FILE 热重载（v0.3.15）+ 旧 VM 清理
+
+**背景**：上一轮把 4 条 UR 新出口加入池（4 Oxylabs + 4 UR），但旧 VM 的 systemd timer 随
+Altare 迁移已停用，容器内没有定时自愈；出口池变更仍靠改平台 `PROXY_POOL` 环境变量（重启网关）。
+本轮把自愈循环搬进容器，并把池文件做成 mtime 热重载。
+
+**改动**：
+1. `Dockerfile`：最终镜像补 `python3` + `curl`，内置 `/usr/local/bin/pool-heal.py`。
+2. `scripts/docker-entrypoint.sh`：
+   - 设置 `PROXY_POOL_FILE` 时，若池文件不存在/为空则把 `PROXY_POOL` 按逗号/分号/换行播种进去
+     （chown 10001:10001，0600），随后在启动网关前 `unset PROXY_POOL DEEPAI_REGISTER_PROXY_POOL`，
+     让网关的 `LoadProxyPool` 真正读文件；mihomo 端口等待同时读取 env 与池文件。
+   - 新增后台循环（不需要 systemd）：首轮延迟 `POOL_HEAL_INITIAL_DELAY`（默认 120s，线上暂设 60s），
+     之后每 `POOL_HEAL_INTERVAL`（默认 1800s）以 `app` 用户执行 `pool-heal.py`，日志加 `[pool-heal]`
+     前缀输出到 stdout（`altr logs` 可见）；仅在 `PROXY_POOL_FILE` 与 `UR_API_KEY` 均配置时启用。
+3. `scripts/pool-heal.py`：路径/接口改为环境变量可覆盖（`PROXY_POOL_FILE`、`POOL_HEAL_POOLFILE`、
+   `POOL_HEAL_LOCK`、`POOL_HEAL_TOPUP_MARK`、`POOL_HEAL_GW`、`UR_API_KEY`、`POOL_HEAL_LANE` 默认 10）；
+   管理口令优先读进程环境；无 `/root/.sk` 时跳过 `curl_ok` 预筛，最终判活仍走网关 `admin checkin`。
+4. 新增 `internal/server/assignpool_test.go`：验证改 `PROXY_POOL_FILE` 后 `assign-proxy` 热重载出新出口。
+5. 线上配置：`PROXY_POOL_FILE=/data/deepaicode2api.pool.txt`、`UR_API_KEY`、`POOL_TARGET=8`、
+   `POOL_HEAL_INITIAL_DELAY=60`；`PROXY_POOL` 保留作为池文件丢失时的首次播种来源。
+6. 清理：旧 VM `liziai`（100.102.148.11）上 `deepaicode2api-poolheal.timer/service` 已不存在；
+   残留的 `/root/pool_heal.py*`、`/root/__pycache__/pool_heal*.pyc`、`/root/.urkey`、`/root/.sk`、
+   `/root/.skm`、`/root/.pool_topup_fail`、`/root/ur-screen.json` 已删除。项目本地清理 `.env`、
+   `.ruff_cache/`、`scripts/__pycache__/`、`dist/`、`evidence/` 及 `exports/` 下过期的
+   `ur-co-prod.json` / `ur-screen-*.json`（保留部署交接与凭据文件）。
+
+**验证**：
+- `go test ./...`、`scripts/lint.sh` 全绿；`pool-heal.py --selfcheck` 通过。
+- tag `v0.3.15` → image.yml 多架构镜像构建成功；`deploy-altare.sh v0.3.15` 上线，
+  `/healthz.version=v0.3.15`、`ready=13`、`degraded=0`、`blocked=0`、`lane=10`、`canary_ok=true`。
+- 入口日志：`[pool] seeded /data/deepaicode2api.pool.txt from PROXY_POOL`、
+  `[pool-heal] started (file=/data/deepaicode2api.pool.txt interval=1800s)`；
+  `assign-proxy` 空 id 探测 `pool_size=8, in_use=8`。
+- 首轮自愈（约 60s 后）：`池 8 账号 13 出口 8` → 8 条出口全部 `活` → `无需替换`。
+
+
+## 139. 2026-12-21 扫描收口：pool-heal 认证出口 ekey 盲区 + 部署脚本控制面重试 + 文档/目录同步（v0.3.16）
+
+**扫描发现**：
+1. 线上 5 条带认证 SOCKS5 出口（`socks5://user:pass@204.143.92.30/36/38/39/40:5599`）绕过 `pool-heal.py` 网关判活：
+   账号侧 `proxy` 存 `host:port`（无 scheme/无认证），`ekey()` 只剥 scheme 保留 `user:pass@` →
+   `by_exit` 查不到账号；随后 `curl_ok()` 在容器内无 `/root/.sk` 时直接返回 True，这几条出口既不探也不报「活」，
+   死掉会被当无主出口静默跳过（12-21 日志每轮只打 8 条「活」）。
+2. `scripts/deploy-altare.sh` 的 `altr` 调用无重试：12-21 实测控制面偶发 `console.altare.gg EOF`，
+   一次抖动会让 `docker set` 假失败，或跳过 2b 的 `redeploy` 判定后白等 5 分钟版本门禁。
+3. 文档漂移：线上 `PROXY_POOL_FILE=/data/deepaicode2api.pool-v2.txt` 且池文件 13 条出口（4 Oxylabs + 4 UR + 5 SOCKS5），
+   `docs/deploy.md` / `docs/config.md` / `docs/pool.md` / `exports/deploy-handover.txt` 仍写 `pool.txt` / 8 条；
+   `docs/models.md` 的 `deepseek-v4.1-flash-fast` 名称仍写 `DeepSeek V4.1 Flash 1017 Fast`（线上为 `DeepSeek V4.1 Flash 1214 Ultrafast`）。
+
+**改动**：
+- `scripts/pool-heal.py`：`ekey()` 去掉 `userinfo@`（`rsplit("@", 1)[-1]`），`selfcheck()` 增加带认证 socks5 与账号 `host:port` 归一断言；docstring 池路径改线上实际值。
+- `scripts/deploy-altare.sh`：新增 `altr_retry()`（3 次 / 间隔 2s），用于 `docker set`、2b 的 `docker info --json`、`docker redeploy`。
+- 文档：`docs/deploy.md` / `docs/config.md` / `docs/pool.md` 同步 `pool-v2.txt`、13 条出口与 `POOL_TARGET` 为下限；`docs/models.md` 修正 `-fast` 名称；`exports/deploy-handover.txt` 刷新 12-21 状态与观测。
+
+**复核（12-21）**：
+- 客户端协议面：`latest.yml` 仍 `0.3.60`（releaseDate 2026-12-15T03:36:36.861Z），与 `internal/model/types.go` 的 `AppVersion=0.3.60` / `LaneVersion=10` 一致；线上 `/healthz` `lane=10 / lane_compiled=10 / lane_upstream=10 / lane_drift=0`、`proof=off`；本机安装的桌面端是 0.3.58（0.3.59 → 0.3.60 白盒复核结论见 `docs/recon.md`，无需重做）。
+- 模型列表与计价：线上 `/v1/models` 35 条（4 免费 / 31 付费），`default=nemotron-3.5-lightning-free`；`models-diff.py` 四列零漂移，仅 `-fast` 名称一处已改；价格档 0.1 / 0.2 / 0.3 / 1 / 2 / 3 / 4 / 6 / 8 / 10 / 12 / 15 / 20 / 40 Theos/次，无 `theos_per_second`；`premier` 仅 31 个付费模型为 true；上下文 33 条 320k + `glyph-cluster` 256k + `claude-haiku-5-5` 95k；纯文本 7 条、接受图片 28 条；`gpt-6.3-astra` 是唯一 `api=openai-responses`。
+- 线上状态：13 账号 / `ready=9`（4 个号当日额度用尽：2 负余额 + 2 零余额，`refresh_at` 05:34Z–08:37Z）/ `degraded=0` / `blocked=0`；`canary_ok=true`；`audit.py` 8 项 0 FAIL / 2 WARN；近 12h 2000 条日志里 502 约 145 条（7%，集中在流式 `deepseek-v4.1-flash`：unexpected EOF 与上游 2m 无首字节各半，属上游侧），400 多为 192512 B body cap。
+- `scripts/lint.sh --no-test` 通过（含 pool-heal selfcheck）；`sh -n scripts/deploy-altare.sh` 通过；`drift-check.sh` 通过（客户端 0.3.60、目录 35 条一致）。
+
+**部署（2026-12-21 07:36Z）**：
+- tag `v0.3.16` → image.yml 构建成功（4m34s，amd64+arm64）；期间 Altare 控制面抖动（`console.altare.gg EOF`、新容器两小时未起，07:32 手动 `altr docker redeploy` 恢复 v0.3.15 后再切 `v0.3.16`），最终 `version=v0.3.16`、digest `9d10cbdf…`、`deployedAt 07:36:06Z`。
+- 线上 `/healthz`：`accounts=13`、`ready=11`、`degraded=0`、`blocked=0`、`models=35`、`lane=10 / drift=0`、`canary_ok=true`、`encrypted=true`；`audit.py` 8 项 0 FAIL / 2 WARN；`drift-check.sh` 通过。
+- `[pool-heal]` 07:37Z 首轮：`池 13 账号 13 出口 13` → 原有 8 条 + 5 条带认证 SOCKS5 全部 `活` → `无需替换`（ekey 修复生效实证）。
+- 部署后复扫目录：上游下线免费 `subq-savant-1.4`、新增免费 `flint-v1.1`（ctx 262,144 / max 196,608 / 纯文本），仍 35 条（4 免费 / 31 付费）；已同步 `docs/models.md`，`models-diff.py` 零漂移。
+- 残留小项：`pool-heal.py` 日志短标签新增 `short()`（只取 host，不再把 `user:pass@` 尾部写进日志）；该函数在 v0.3.16 标签之后提交，随下一版镜像生效（v0.3.16 的 5 条 SOCKS5 日志标签仍含凭据尾部 4 字符）。
