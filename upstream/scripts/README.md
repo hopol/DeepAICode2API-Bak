@@ -11,6 +11,7 @@
 | `lint.sh` | POSIX `sh` + Go + Node | 与 CI 一致的本地静态门禁：gofmt、go vet、反向依赖架构边界检查、前端全部 JS 语法检查、控制台 DOM 冒烟；默认附带 `go test`，传 `--no-test` 只跑静态检查与前端冒烟 | `sh scripts/lint.sh` / `sh scripts/lint.sh --no-test` |
 | `coverage-gate.sh` | `bash` + Go | 按包检查最低单测覆盖率红线，防止重构搬移代码时遗漏测试 | `bash scripts/coverage-gate.sh` |
 | `console-smoke.mjs` | Node.js（零依赖） | 控制台前端 DOM 冒烟测试：校验全部 ES 模块导出、i18n 词典一致性与关键交互逻辑 | `node scripts/console-smoke.mjs` |
+| `models-diff.py` | Python 3（stdlib） | 模型目录比对（`drift-check.sh` / 每周 drift.yml 用）：结构性漂移（增删 / ctx / max）退出码 1，计费（只动 Theos/次）只报告（`--strict-billing` 才算失败）；`--sync` 按快照重写 `docs/models.md` 表格（保留名称 / 说明），`--selfcheck` 由 `lint.sh` 调 | `python3 scripts/models-diff.py <快照> docs/models.md [--sync]` |
 | `race-shim.sh` | POSIX `sh`（Windows + scoop mingw） | 为只带 `ld.bfd.exe` 的 mingw runtime 补齐 `ld.exe`，使 Windows 下 `go test -race` 可用 | `sh scripts/race-shim.sh` |
 
 ---
@@ -24,7 +25,7 @@
 | `deploy-vm.sh` | POSIX `sh` + Tailnet SSH | **已停用**（liziai 真 VM + systemd + 二进制，2026-12-14 切 Altare 后清数据；2026-12-19 旧 VM 的 poolheal timer/残留已清理）；留作历史参考 | — |
 | `deploy.sh` | POSIX `sh` + Docker | 单机构建 / 打不可变 tag / 启动容器 / 等待 `/healthz` 就绪；指定 `DEEPAI2API_IMAGE` 可直接回滚到旧镜像 | `sh scripts/deploy.sh v0.1.32` |
 | `deploy-workstation.sh` | POSIX `sh` + Docker | 线上工作站拉取 GHCR 多架构镜像并热切换容器（免二进制拷贝） | `sh scripts/deploy-workstation.sh <tag>` |
-| `pool-heal.py` | Python 3 + curl（容器入口后台循环每 30 分钟；旧 VM 的 systemd timer 兼容） | 出口池自愈：用网关自身路径（单号 checkin）判定死出口 → `rotate-exit` 复活 / 新建候选 / 挪号，改 `PROXY_POOL_FILE` 热重载，不重启服务。容器内读取 `DEEPAI2API_ADMIN_PASSWORD`、`UR_API_KEY`、`PROXY_POOL_FILE`（无 `/root/.sk` 时跳过 curl 预筛，交给网关复验）；VPN 被拒（文案里没错误码）按出口级判死，但全池同时被拒时不动 | `python3 scripts/pool-heal.py`（`POOL_TARGET` 可调目标出口数） |
+| `pool-heal.py` | Python 3 + curl（容器入口后台循环每 30 分钟；旧 VM 的 systemd timer 兼容） | 出口池自愈：以网关出口预检为准判定死出口（`GET/POST /admin/api/exits`，预检失败的出口会被网关沿用全局出口、账号 checkin 仍成功，所以不能只看 checkin；旧网关自动回退 checkin 口径）→ `rotate-exit` / 新建候选 / 挪号（复验要出口预检 + checkin 双通），改 `PROXY_POOL_FILE` 热重载，不重启服务。容器内读取 `DEEPAI2API_ADMIN_PASSWORD`、`UR_API_KEY`、`PROXY_POOL_FILE`（无 `/root/.sk` 时跳过 curl 预筛，交给网关复验）；VPN 被拒（文案里没错误码）按出口级判死，但全池同时被拒时不动 | `python3 scripts/pool-heal.py`（`POOL_TARGET` 可调目标出口数） |
 
 ---
 

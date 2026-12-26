@@ -83,7 +83,7 @@ sh scripts/deploy-vm.sh v0.2.1 -n         # 干跑：只打印将要做什么，
   但**不要用 `curl_ok` 当最终判据**——它用同一把 `/root/.sk`，撞上 `check_in_refused`（账号级节流）
   会把好出口全判死，真正的判据是网关 `admin checkin`。
 
-> `X-DeepAI-Code-Theos: 10` 是当前客户端（0.3.60）的车道（0.3.58–0.3.59 是 9，0.3.52–0.3.57 是 8，0.3.41–0.3.50 是 7）。车道门槛由上游随时调整：
+> `X-DeepAI-Code-Theos: 10` 是当前客户端（0.3.61）的车道（0.3.58–0.3.59 是 9，0.3.52–0.3.57 是 8，0.3.41–0.3.50 是 7）。车道门槛由上游随时调整：
 > 2026-11-18 是「只有 7」，2026-11-19 放宽成 ≤7 通过，2026-11-25 变为 7 / 8 窗口，2026-11-28 实测 7 已返回 426（仅 8 通过），
 > 2026-12-04 复测放宽成 ≤8，2026-12-06 上午开放 8 / 9 过渡窗口、**15:45（0.3.58 发布后）收紧为仅 9 通过（7 / 8 / 10 均 426）**，
 > 2026-12-16 实测 9 / 10 放行、11 返 426（网关 v0.3.10 起发 10）。详见 `docs/recon.md` §3。
@@ -159,16 +159,19 @@ altr logs deepaicode2api --since 10m       # 应用日志 + [mihomo] 启动日�
 ```
 
 **出口池自愈（容器内后台循环，无 systemd）**：镜像已内置 `pool-heal.py`（带 Python3 + curl）。
-配置 `PROXY_POOL_FILE=/data/deepaicode2api.pool-v2.txt` 与 `UR_API_KEY` 后，入口脚本会在启动网关前
+配置 `PROXY_POOL_FILE=/data/deepaicode2api.pool-v3.txt` 与 `UR_API_KEY` 后，入口脚本会在启动网关前
 起一个后台循环：首轮延迟 `POOL_HEAL_INITIAL_DELAY`（默认 120s），之后每 `POOL_HEAL_INTERVAL`
 （默认 1800s）执行一轮；日志以 `[pool-heal]` 前缀输出到 `altr logs`。首次启动若池文件不存在，
 入口脚本会把现有 `PROXY_POOL` 按逗号/换行播种到池文件，然后 `unset PROXY_POOL` 让网关只读
-`PROXY_POOL_FILE`（mtime 热重载，改池不重启）。`POOL_TARGET` 设为目标出口数下限（当前线上 8；池文件现有 13 条出口：4 Oxylabs + 4 UR + 5 条带认证 SOCKS5，超过目标不增补）。
+`PROXY_POOL_FILE`（mtime 热重载，改池不重启）。`POOL_TARGET` 设为目标出口数下限（当前线上 8；池文件现有 10 条出口：5 条 UR + 5 条带认证 SOCKS5；2026-12-25 起去掉已过期的 4 条 Oxylabs，新增 `socks5://198.65.8.40:6997`，超过目标不增补）。
+判活以网关的出口预检事实为准（`GET/POST /admin/api/exits`：预检失败的出口会「沿用全局出口」，
+账号 checkin 成功不代表出口活；`pool-heal.py` 判死 / rotate / 新候选复验都强制重探，见 docs/pool.md §6.3）；
+`/healthz` 的 `exits_failed` 就是预检失败的出口数。
 旧 VM 的 `deepaicode2api-poolheal.timer` 不再需要，且旧 VM 侧 timer 单元与池自愈残留文件已清理。
 
 ```bash
 altr docker env set deepaicode2api \
-  PROXY_POOL_FILE=/data/deepaicode2api.pool-v2.txt \
+  PROXY_POOL_FILE=/data/deepaicode2api.pool-v3.txt \
   UR_API_KEY=… POOL_TARGET=8
 ```
 

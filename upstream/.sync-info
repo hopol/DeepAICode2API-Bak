@@ -1,5 +1,5 @@
-commit=297aa262dba55ea10db487a166809ce14bf82119
-timestamp=2026-12-21T08:34:34Z
+commit=04749e67e3d8660ccd2516e0c2997103f98b7db1
+timestamp=2026-12-26T08:20:33Z
 upstream_url=https://github.com/2951461586/DeepAICode2API
 upstream_branch=main
-source_ref=v0.3.16-1-g297aa26
+source_ref=v0.3.21

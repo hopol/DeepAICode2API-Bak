@@ -14,6 +14,11 @@
 
 | 版本 | 条目 | 一句话 |
 | --- | --- | --- |
+| v0.3.21 | 144 | 修 P2-7 根因：`not available on this endpoint` 一次即事实（删掉 5 分钟 / 2 次失败窗口）、不可用 TTL 10 分钟 → 45 分钟（> canary 15 分钟周期）；上线后 `fallback_model` 改回空（上游 nemotron 已恢复，`default_model` 回目录默认） |
+| v0.3.20 | 144 | 二次扫描（38 条 / `glyph-cluster` 下线 / 计费仍摇）+ 线上停用负余额号 `zupxzenogljb` + `models-diff.py` 漂移分级（结构性 exit 1 / 计费只报告）与 `--sync` 重写 `models.md` + body cap 已拒请求不再打「接近阈值」WARN；上线后发现默认模型 `nemotron-3.5-lightning-free` 被上游全端点 400，先 `fallback_model=flint-v1.1` 临时恢复 canary（根因待修） |
+| v0.3.19 | 143 | 修 pool-heal 判活盲区：出口预检成为网关一等事实（`GET/POST /admin/api/exits`、强制重探跳过 10 分钟 TTL、checkin 结果带 `exit`、healthz `exits_failed`），`pool-heal.py` 判死 / rotate / 新候选复验改按出口预检（旧网关自动回退账号口径；全池预检失败时先确认兜底路径） |
+| v0.3.18 | 141 | 例行扫描（2026-12-23）：客户端 0.3.61 白盒复核（车道仍 10，推理协议面零变更，只跟 `AppVersion` 到 0.3.61；beacon 可选 `ad=`、`X-DeepAI-Code-Surface: cli`、`/deepai_code/device/` 属协议面外）；上游目录稳定到第三变体 C（39 条 17 免费 / 22 付费 / 默认 `glm-5.3-flash`，新增 4 个免费模型）；线上 audit 0 FAIL / 2 WARN、502 3.5%、400 以 176 条 body cap 为主 + 22 条 `model_not_found`；顺手修 `drift-check.sh`/`prefix-churn.mjs` 的默认网关地址（旧的 liziai 域名已下线）；tag `v0.3.18` 上线（digest `4c275844…`，目录此时回 D 变体 4 免费 / 默认 nemotron） |
+| v0.3.17 | 140 | 例行扫描 + 上线：客户端 0.3.60 零漂移；上游目录两份变体交替（A 4 免费/默认 `nemotron-3.5-lightning-free` 为线上当前值；B 13 免费/默认 `glm-5.3-flash` 在 01:36Z/06:40Z 两次出现，07:03Z 重启又回 A），`claude-sonnet-5-5`/`claude-opus-5-5` 名称改 5.6；线上 audit 0 FAIL / 2 WARN、502 5%；tag `v0.3.17` 上线（`pool-heal.py` `short()` 日志脱敏生效：13 出口全活、标签仅 host）；文档同步 `models.md`/`limitations`/`api.md`/README |
 | v0.3.16 | 139 | 扫描收口：`pool-heal.py` `ekey()` 剥 `user:pass@`（修 5 条认证 SOCKS5 出口绕过网关判活的盲区，selfcheck 加断言；07:37Z 首轮 13/13 全 `活`）+ `deploy-altare.sh` 控制面 `altr` 调用重试 3 次（含 already deploying）+ 文档同步 `pool-v2.txt`/13 出口 + 部署上线 `v0.3.16`（07:36Z，健康）；客户端 0.3.60 零漂移；目录部署后再扫 `subq-savant-1.4` 下线 / `flint-v1.1` 新增（仍 35 条 4 免费 31 付费）并同步 `models.md` |
 | v0.3.15 | 138 | 容器内出口池自愈循环 + `PROXY_POOL_FILE` 热重载（Dockerfile 内置 python3/curl/pool-heal；入口首启播种池文件并 unset `PROXY_POOL`，后台循环每 30 分钟以 app 用户跑 pool-heal，日志 `[pool-heal]`）；线上切 `PROXY_POOL_FILE=/data/deepaicode2api.pool.txt` + `UR_API_KEY`，首轮 8 出口全活；旧 VM timer 残留与项目测试/临时/备份文件清理 |
 | v0.3.14（部署） | 137 | 例行扫描：客户端仍 0.3.60 零漂移；目录 02:03Z 短暂出现「13 免费 / 默认 glm-5.3-flash」变体、02:10Z / 02:18Z 两次拉取又回到「4 免费 / 默认 nemotron」（上游目录摇摆，models.md 不动、写入 limitations）；v0.3.14 真正上线（tag 已指但未拉新镜像，`redeploy` 后 digest `0d147ae`）；body cap 线上 196608 → 192512（188 KB，治 192–194 KB 请求流式 2m 无数据 502）；`audit.py` 7 PASS |
@@ -94,6 +99,11 @@
 
 - 137 2026-12-19 例行扫描 + 上游目录摇摆（短暂 13 免费 / 默认 glm-5.3-flash，随后回到 4 免费 / nemotron）+ v0.3.14 上线 + body cap 188 KB
 - 139 2026-12-21 扫描收口 + v0.3.16 上线（pool-heal 认证出口 ekey 盲区、控制面重试、目录 subq→flint-v1.1）
+- 140 2026-12-22 例行扫描 + v0.3.17 上线：客户端 0.3.60 零漂移 + 目录 A/B 灰度摇摆（按 A 记录）+ pool-heal 日志脱敏生效
+- 141 2026-12-23 例行扫描：客户端 0.3.61 白盒复核（车道 10 不变，只跟 `AppVersion`）+ 目录第三变体 C（39 条 / 17 免费 / 默认 glm-5.3-flash，+4 免费模型）+ 文档同步
+- 142 2026-12-25 例行扫描（客户端 0.3.61 / 目录 D 变体零漂移）+ Oxylabs 4 条出口 407 过期 → 换池文件 `pool-v3`（去 Oxylabs、加 `socks5://198.65.8.40:6997`）、4 个号重分配出口
+- 143 2026-12-25 修 pool-heal 判活盲区：出口预检成为一等事实（`/admin/api/exits` GET / 强制重探 + checkin 带 `exit` + healthz `exits_failed`）、自愈循环改按出口预检判死（纯函数 + selfcheck 覆盖）、旧网关自动回退
+- 144 2026-12-25 二次扫描（38 条 / `glyph-cluster` 下线 / 计费仍在摇）+ 停用负余额号 `zupxzenogljb` + `models-diff.py` 漂移分级（结构性 exit 1 / 计费只报告）与 `--sync` 重写 `models.md` + body cap 已拒请求不再打「接近阈值」WARN（未上线）
 - 138 2026-12-19 容器内出口池自愈循环 + `PROXY_POOL_FILE` 热重载（v0.3.15）+ 旧 VM/timer 与项目测试/临时/备份文件清理
 - 132 2026-12-16 客户端 0.3.60 同步：车道 9 → 10（白盒复核双包 diff，`LaneVersion` 10 / `AppVersion` 0.3.60，目录 33 条零漂移）（v0.3.10）
 - 130 2026-12-15 例行扫描（客户端 0.3.59 零漂移 / 目录 32→33 / lane_upstream 10 观测 / geonode 代理列表实测 0/500 不可用）

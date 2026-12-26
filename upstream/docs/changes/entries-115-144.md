@@ -1035,3 +1035,315 @@ Altare 迁移已停用，容器内没有定时自愈；出口池变更仍靠改�
 - `[pool-heal]` 07:37Z 首轮：`池 13 账号 13 出口 13` → 原有 8 条 + 5 条带认证 SOCKS5 全部 `活` → `无需替换`（ekey 修复生效实证）。
 - 部署后复扫目录：上游下线免费 `subq-savant-1.4`、新增免费 `flint-v1.1`（ctx 262,144 / max 196,608 / 纯文本），仍 35 条（4 免费 / 31 付费）；已同步 `docs/models.md`，`models-diff.py` 零漂移。
 - 残留小项：`pool-heal.py` 日志短标签新增 `short()`（只取 host，不再把 `user:pass@` 尾部写进日志）；该函数在 v0.3.16 标签之后提交，随下一版镜像生效（v0.3.16 的 5 条 SOCKS5 日志标签仍含凭据尾部 4 字符）。
+
+## 140. 2026-12-22 例行扫描 + v0.3.17 上线（目录灰度摇摆复核 / pool-heal 日志脱敏生效）+ 文档同步
+
+**扫描结果（线上 v0.3.16 / HEAD 297aa26）**：
+
+1. **客户端与协议面零漂移**：`latest.yml` 仍 `0.3.60`（releaseDate `2026-12-15T03:36:36.861Z`），
+   与 `internal/model/types.go` 的 `AppVersion=0.3.60` / `LaneVersion=10` 一致；`/healthz`
+   `lane=10 / lane_compiled=10 / lane_upstream=10 / lane_drift=0`、`proof=off`、`encrypted=true`。
+   无新客户端版本 → 无需重做白盒复核。
+2. **上游目录灰度摇摆（两份变体交替）**：35 条模型，出现两份目录：
+   - **A（4 免费 / 31 付费，`default=nemotron-3.5-lightning-free`）**：12-18 起线上常态；
+   - **B（13 免费 / 22 付费，`default=glm-5.3-flash`）**：9 个 flash 档模型
+     （`glm-5.3-flash` / `deepseek-v4.1-flash` / `qwen-4-35b-a3b` / `minimax-m3.1-flash` /
+     `muse-ember` / `gpt-6-luna` / `claude-haiku-5-5` / `mimo-2.6-flash` / `inkling-2-mini`）
+     重新标 0 Theos。12-22 实测序列：**01:36Z** 网关缓存已是 B；**06:40Z** 显式
+     `POST /admin/api/models` 刷新仍是 B；**07:03Z** v0.3.17 重启后的启动探目录又回到 A。
+   → 与 12-19 的摇摆同源，尚未落定；`docs/models.md` 按 07:03Z 线上当前值（A）记录，并在说明与
+   `docs/limitations.md` 注明 B 变体。两份目录除计价 / 默认外逐字段一致，仅名称两处变化：
+   `claude-sonnet-5-5` → `Claude Sonnet 5.6`、`claude-opus-5-5` → `Claude Opus 5.6`；
+   字段并集不变、无 `theosPerSecond`、`gpt-6.3-astra` 仍是唯一 `api=openai-responses`。
+   **网关代码无需改**：`theosPerRequest > 0` 自动决定计费选号（`requireQuota`），`default` 跟目录。
+3. **线上运行**：13 账号 / `ready=9`（4 个号额度用尽：2 负余额 `-0.048` / `-15.81` + 2 零余额，
+   `quota_fresh=13`、`quota_due=0`）/ `degraded=0` / `blocked=0` / `canary_ok=true`；
+   `audit.py` 8 项 **0 FAIL / 2 WARN**（`logs.model_not_found` 2 条：`beam-contributor` 与
+   `nemotron-3.5-lightning-free` 各 1 条 `not available on this endpoint`；`dup_body_400` 4 条）；
+   近 ~19.5h 2000 条日志：200 1711 / 400 133 / 502 100（5%，低于上轮 7%；集中在流式
+   `claude-haiku-5-5` 63 与 `gpt-6-luna` 21：unexpected EOF 58 + 上游 2m 无首字节 42）/ 504 13 / 499 43，
+   400 仍以 192512 B body cap 为主（131）。`[pool-heal]` 每轮 `池 13 账号 13 出口 13` → 全部 `活` → `无需替换`。
+4. **待发版小项（已随本轮上线带走）**：`pool-heal.py` 的 `short()` 日志脱敏已在 HEAD
+   （`297aa26`）但不在 v0.3.16 镜像里，线上 `[pool-heal]` 标签仍含 SOCKS5 凭据尾 4 字符
+   （如 `rSbW@204`）→ 打 v0.3.17 上线后生效。
+5. 扫描过程中 Altare 控制面再次出现 `console.altare.gg EOF`（`altr docker env ls`），重试后恢复；
+   GitHub API 在等 image 构建时也偶发一次 EOF。
+
+**改动**：文档同步（`docs/models.md`、`docs/limitations.md`、`docs/changes.md`、
+`exports/deploy-handover.txt` 观测段）；无代码改动（`pool-heal.py` 的 `short()` 与
+`deploy-altare.sh` 重试已在 v0.3.16 之后提交，本轮只是随 tag 进镜像）。
+
+**验证（v0.3.16 期）**：`models-diff.py` 对 B 目录四列零漂移（后改回 A 再复跑零漂移）；
+`sh scripts/drift-check.sh` 通过；`scripts/audit.py` 8 PASS / 0 FAIL / 2 WARN；`lint.sh --no-test` 通过。
+
+**发布与部署（2026-12-22）**：
+- 提交 `77ea89d`（文档扫描）+ `0e5b2f2`（v0.3.17 版本号）→ tag `v0.3.17` 推送，image.yml 成功
+  （digest `sha256:9326e9713b818d6c521f7ac0cdfbd5c6e0a9fd1a3182ccaad73e535ef2d3565e`）。
+- `sh scripts/deploy-altare.sh v0.3.17`：`docker set` 已切 tag，脚本判定运行镜像落后触发
+  `redeploy` 时平台回 `already deploying`（`altr_retry` 按约定当成功，由版本门禁兜底）；
+  门禁通过：`altr docker info` status=live、digest 与 GHCR 一致、`/healthz.version=v0.3.17`。
+- 重启后观测：`/healthz` `accounts=13 / ready=6（当日额度用尽号 + 重启后首轮付费探测）/ degraded=0 /
+  blocked=0 / models=35 / default=nemotron-3.5-lightning-free / canary_ok=true / encrypted=true /
+  quota_fresh=13 / quota_due=0`；`audit.py` 8 项 0 FAIL / 2 WARN（`model_not_found` 2、`dup_body_400` 4）。
+- `[pool-heal]` 07:04Z 首轮：`池 13 账号 13 出口 13` → 13 条全 `活` → `无需替换`，标签已脱敏为
+  纯 host（`ylabs.io` / `your.com` / `43.92.30`…），不再带 `user:pass@` 尾 4 字符（`short()` 生效实证）。
+- 目录复查：启动日志 07:03:22Z `模型目录已更新：35 个模型，默认 nemotron-3.5-lightning-free`
+  → 上游目录回到 A 变体（见上文第 2 点），文档已按 A 记录并注明 B 变体。
+- 跟进提交（docs only，tag 之后）：把 `docs/models.md` / `README*.md` / `docs/api.md` 的默认模型与计价
+  回正为 A 变体，并在 `docs/limitations.md` / 本条目记录 12-22 的 A/B 摇摆序列。
+
+## 141. 2026-12-23 例行扫描：客户端 **0.3.61** 白盒复核（车道仍 10，只跟 `AppVersion`）+ 上游目录第三变体 C（39 条 / 17 免费 / 默认 glm-5.3-flash）+ 文档同步
+
+**扫描结果（线上 v0.3.17 / HEAD 0f28e36，2026-12-23 07:16Z–07:25Z）**：
+
+1. **客户端版本漂移并已白盒复核：`latest.yml` 0.3.61**（`releaseDate` 2026-12-22T05:17:38.189Z，
+   x64 968,658,224 B / sha512 `19nM+YHY…`，arm64 811,593,512 B / `Qw4s13iC…`）。
+   - **车道未变**：线上 `/healthz` `lane=10 / lane_compiled=10 / lane_upstream=10 / lane_drift=0`、
+     `canary_ok=true`（`glm-5.3-flash`）；白盒解出 0.3.61 的 `DEEPAI_LANE_HEADERS` 仍是
+     `Theos:"10"` + `Instance: randomBytes(16).hex`，逐字符与 0.3.60 相同。
+   - **白盒 0.3.60 → 0.3.61**（x64 安装包下载 sha512 与 `latest.yml` 一致；解出 `app.asar` 22,824,926 B /
+     2,345 文件、`server.asar` 262,984,078 B / 25,250 文件、`binCli-axFbL0sd.mjs` 12,057,317 B /
+     1,232 个 `//#region`，对照 0.3.60 的 36,256,604 B / 294,124,224 B / `binCli-8M1oDADW.mjs`
+     13,218,251 B / 1,506 区域；`t3codeCommitHash` `025c4d21e446` → `bb6cc44563b1`）：
+     推理侧协议面**零变更** —— 6 个头（Theos / Instance / Machine / Check-In / Beacon / Proof）、
+     端点集合、`laneProof.ts`（`--attest` helper 协议）、Proof 输入 `{n,a,m,i,v}` / `{n,b}`、
+     机器指纹算法（固件 UUID / `/etc/machine-id` → sha256 hex）、
+     `@earendil-works/pi-coding-agent` 的 `openai-completions` chunk（36,843 B / `3aae8673…`）
+     全部相同；新增的只有协议面外的可选内容：beacon 尾部可选 `ad=<赞助位检查结果>`、
+     `/gravity-display-proxy` 上的 `X-DeepAI-Code-Surface: cli`（终端 ad 模式，推理不发）、
+     新端点 `/deepai_code/device/`（CLI 设备登录）与 5 个新 `src/deepai/*` 模块
+     （`deviceSignIn` / `environmentCredential` / `headless` / `openCodeDeadline` / `wireDiagnostics`）。
+     完整记录见 `docs/recon.md` 顶部 0.3.61 段。
+   - **结论**：只跟 `AppVersion` → **`0.3.61`**（`internal/model/types.go`），`LaneVersion` 保持 10；
+     `scripts/drift-check.sh` 恢复零漂移（CI 周一 drift 任务不再红）。
+2. **上游目录第三变体 C（稳定 > 一次扫描窗口）**：`/v1/models` 39 条（**17 免费 / 22 付费**），
+   `default=glm-5.3-flash`；07:16Z–07:19Z 连续三次拉取一致，`/healthz` `models=39`
+   `default_model=glm-5.3-flash`、`models_unavailable=[]`。相对 docs 记录的 A 变体：
+   - 9 个 flash 档（`glm-5.3-flash` / `deepseek-v4.1-flash` / `qwen-4-35b-a3b` /
+     `minimax-m3.1-flash` / `muse-ember` / `gpt-6-luna` / `claude-haiku-5-5` /
+     `mimo-2.6-flash` / `inkling-2-mini`）由 0.1–0.3 Theos 改回 **0**；
+   - 新增 4 个免费模型：`mistral-5-nano`（Mistral 5 Nano，320k / 262,144）、
+     `hy4-flash`（Tencent HY4 Flash，320k / 64,000）、`subq-savant-1.5`（SubQ Savant 1.5，320k /
+     131,072，接替 12-21 下线的 1.4）、`ling-3.0-flash`（Ling 3.0 Flash，256k / 32,000，**纯文本**）；
+   - 其余字段（名称、ctx、max、api、premier、input、reasoning）逐字段一致；`gpt-6.3-astra` 仍是
+     唯一 `api=openai-responses`；无 `theosPerSecond`；付费档价格 0.3 / 1 / 2 / 3 / 4 / 6 / 8 / 10 / 12 / 15 / 20 / 40 不变。
+   **网关代码无需改**：`theosPerRequest > 0` 决定计费选号，`default` 跟目录。
+3. **线上运行**：13 账号 / `ready=11` / `degraded=0` / `blocked=0` / `encrypted=true` / `proof=off` /
+   `quota_fresh=3–4` / `quota_due=0` / `proxy_cooling=0`；`audit.py` 8 项 **0 FAIL / 2 WARN**。
+   近 ~18.7 h 2000 条请求日志：**200 1724 / 400 198 / 502 69 / 499 9**
+   - 400：**176 条 body cap**（192512 B，客户端 claude-cli / deepseek-harness / copilot-agent-runtime
+     的长会话，仍是最大的一类拒绝，占全部请求 8.8%）+ **22 条 `model_not_found`**
+     （`beam-contributor` 19 条 + `nemotron-3.5-lightning-free` 3 条，集中在 12-22 13:42Z–16:47Z，
+     当时目录把这些模型列为可用而上游端点不认；12-23 扫描窗口已不再出现，`models_unavailable` 现为空）；
+   - 502：**3.5%**（上轮 5% / 7%），仍全是上游侧长流式行为：`unexpected EOF` 45 +
+     上游 2m 无首字节 23 + 1 条传输错误；集中在 `deepseek-v4.1-flash` 21 / `gpt-6-luna` 19 /
+     `claude-haiku-5-5` 12 / `qwen-4-35b-a3b` 10（都是 13 万–16 万 token 的长会话流式）；
+   - 499 9 条（客户端主动取消），与上轮 43 条相比大降；`cost>0` 的请求 0 条（目录全免费阶段）。
+4. **仓库健康**：`go test ./...` 全绿（22 包）；`scripts/lint.sh --no-test` 通过（含 pool-heal selfcheck、
+   前端冒烟）；无新增 `shortcut:` 债。CI 最近 8 次（ci / image / drift）全 success。
+   **待优化项（本轮未动）**：body cap 400 已连续两轮是第一大拒绝（8.8%，`context_body_bytes=192512`
+   是上游 ~196 KB 静默砍头的保险值，降不动也提不了，只能靠客户端压缩历史 / 减少 tools）；
+   502 3.5% 仍是上游长流式侧，网关无动作可做；两项都已在 `docs/limitations.md` 记录在案。
+
+**改动**：`internal/model/types.go` `AppVersion` 0.3.60 → **0.3.61**（`LaneVersion` 不变；注释改写为 0.3.61 复核结论）；
+文档 —— `docs/models.md` 按 C 变体重排 39 条（4 个新模型入表、9 个 flash 档改免费、
+`glm-5.3-flash` 标为当前默认、纯文本列表补 `ling-3.0-flash`、计费段改为多变体说明）；
+`docs/recon.md` 顶部补 0.3.61 白盒段；`docs/limitations.md` 摇摆段补 12-23 的 C 变体与
+`model_not_found` 22 条；`docs/api.md` / `README*.md` 的默认模型与示例改 `glm-5.3-flash`；
+`docs/changes.md` 索引 + 本条目；`exports/deploy-handover.txt` 观测段刷新。
+
+**验证**：`models-diff.py` 对 C 变体四列零漂移（39 条 17 免费 / 22 付费）；
+`audit.py` 8 项 0 FAIL / 2 WARN；`go test ./...` 全绿；`scripts/lint.sh --no-test` 通过；
+`sh scripts/drift-check.sh` 客户端版本一致（0.3.61；未设 `GATEWAY_KEY` 跳过目录项）。
+
+**发布与部署（2026-12-23，tag `v0.3.18`）**：
+- 提交 `ca8e6fb` 推 main + tag `v0.3.18` → image.yml 成功（digest
+  `sha256:4c275844cb09…48e1f5`）；`sh scripts/deploy-altare.sh v0.3.18`：`docker set` 已切 tag，
+  `redeploy` 回 `already deploying`（`altr_retry` 当成功）但版本门禁随即通过，确认
+  `altr docker info` status=live、digest 与 GHCR 一致、`/healthz.version=v0.3.18`。
+- 重启后观测（07:58Z）：`/healthz` `accounts=13 / ready=9 / degraded=0 / blocked=0 / models=39 /
+  default=nemotron-3.5-lightning-free / canary_ok=true（nemotron-3.5-lightning-free）/
+  lane=10 / lane_upstream=10 / lane_drift=0 / encrypted=true / quota_fresh=13 / quota_due=0`。
+- **目录在部署窗口内又摆了一次（已写进 docs）**：07:16Z–07:19Z 是变体 C（39 条 / 17 免费 /
+  默认 `glm-5.3-flash`，当时按 C 提交了文档）；07:58Z v0.3.18 启动探测回到变体 D
+  （39 条 / **4 免费 / 35 付费** / 默认 `nemotron-3.5-lightning-free`，9 个 flash 档恢复 0.1–0.3 Theos，
+  4 个新模型 0.1）。`docs/models.md` 已改按 D 记录（新模型保留在表内），`docs/limitations.md`
+  补 C→D 序列；`models-diff.py` 对 D 四列零漂移。
+- 顺手修脚本默认地址：`scripts/drift-check.sh` 的 `GATEWAY_URL` 默认值还是已下线的
+  `https://gw.liziai.cloud`（带 `GATEWAY_KEY` 跑必 SSL 失败，CI 因不设 key 才没暴露），
+  `scripts/prefix-churn.mjs` 的 `GW` 默认值同病（`deepai-gw.liziai.cloud`）→ 都改指现网
+  `https://deepaicode2api.go.altare.global`（`audit.py` 默认值已是现网）。
+- 跟进提交：`docs: 目录 C→D 复核 + v0.3.18 上线记录`。`scripts/audit.py` 部署后复核 8 项
+  0 FAIL / 2 WARN（logs 窗口 200 1735 / 400 189 / 502 65 / 499 10 / 403 1）；
+  `scripts/drift-check.sh`（带 `GATEWAY_KEY`，默认地址已改）客户端 0.3.61 与目录 D 均零漂移。
+
+## 142. 2026-12-25 例行扫描（零漂移）+ Oxylabs 出口过期换池 `pool-v3`
+
+**扫描结果（线上 v0.3.18 / HEAD b4c60d4，2026-12-25 00:16Z–00:45Z）**：
+
+1. **客户端 / 协议面零漂移**：`latest.yml` 仍 `0.3.61`（sha512 `19nM+YHY…`）＝ `AppVersion`；
+   `lane=10 / lane_compiled=10 / lane_upstream=10 / lane_drift=0`、`canary_ok=true`。
+2. **目录零漂移**：线上 39 条 / 4 免费 / 35 付费 / 默认 `nemotron-3.5-lightning-free`（D 变体），
+   `drift-check.sh` 带 `GATEWAY_KEY` 双项一致。`go test ./...` 全绿、`lint.sh --no-test` 通过。
+3. **线上运行 / 代理池事件**：`audit.py` 8 项 0 FAIL / 2 WARN（`model_not_found` 10、`dup_body_400` 7）。
+   00:25Z 起 4 条 Oxylabs 出口（`isp.oxylabs.io:8001–8004`）CONNECT 返回 **HTTP 407**（套餐已过期，
+   本机直连同样 407 `Basic realm="Oxylabs"`）：网关按设计「沿用全局出口」，该 4 个号（`laoda0226` /
+   `lilimingming2233` / `lizi451203` / `migueladorno236`）的 `GET /deepai_code/theos` 随即 401、余额读 0。
+   `pool-heal` 仍报 13 条全 `活` —— liveness 走网关 admin checkin，出口预检失败后兜底全局出口成功，
+   出口被判活（**盲区**：407 这类出口认证失败在自愈循环里不可见）。
+4. **请求侧**：近 7.7h 724 条 200 466 / 502 220 / 400 26 / 499 6 / 504 4 / 408 2；502 中 222 条是
+   `deepseek-v4.1-flash` 流式（unexpected EOF 138 + 上游 2m 无首字节 81），集中在 12-24 23:00Z–12-25 00:30Z、
+   单客户端 `AsyncOpenAI/Python 2.37.0` 的万级 body、分散 11 个账号 → 上游长流式行为；
+   400 里 15 条 body cap + `nemotron-3.5-lightning-free` `not available on this endpoint` 10 条
+   （`/responses` 4 条全挂、`/messages` 6 条，其余 13 条成功 → `/v1/responses` 不认该默认模型）。
+
+**处置（配置层面，无代码改动）**：
+
+- 新池 = 5 UR + 5 条带认证 SOCKS5（**去掉 4 条过期 Oxylabs，新增 `socks5://…@198.65.8.40:6997`**）。
+  池文件内没有 API 可写（`files put` 到不了 `/data`、容器无 exec），按入口脚本的播种路径换文件：
+  `altr docker env set deepaicode2api PROXY_POOL=<10 条> PROXY_POOL_FILE=/data/deepaicode2api.pool-v3.txt`
+  → 重启播种（`[pool] seeded /data/deepaicode2api.pool-v3.txt`），旧的 `pool-v2.txt` 留在 `/data` 无人引用。
+- 4 个失效出口上的号用 `assign-proxy` 显式重分配（`reassign:true` + `proxy`，避免 least-used 连点同一条）：
+  `laoda0226` → 新 SOCKS5 `198.65.8.40:6997`、`lilimingming2233` → `204.143.92.36:5599`、
+  `lizi451203` → `204.143.92.39:5599`、`migueladorno236` → `06h8phs25…:7143`。
+- 复核：`/healthz` 13 账号 / 10 出口 / `ready=11` / degraded=0 / blocked=0 / quota_fresh=13 /
+  canary_ok=true / lane_drift=0；`[pool-heal]` 00:41 首轮 `池 10 账号 13 出口 10` 全 `活`、`无需替换`；
+  4 个号余额复探回到上游真实值（45/45/33；`migueladorno236` 上游 checkin 自身报 0）。
+
+**遗留**：① `pool-heal` 对「代理层 407 但网关兜底全局出口成功」的出口判活盲区未修（本轮未动代码）；
+② 13 号对 10 出口，3 条出口各带 2 个号（冗余比之前薄）；③ `/v1/responses` 上的 nemotron 400 未处理。
+
+## 143. 2026-12-25 修 pool-heal 判活盲区：网关出口预检成为一等事实（`/admin/api/exits`）+ 自愈循环改判口径（v0.3.19）
+
+**背景**：条目 142 里 4 条 Oxylabs 出口 CONNECT 407（套餐过期），网关按设计「沿用全局出口」，
+账号 checkin 全部成功 → `pool-heal.py` 每轮报 13 条全「活 / 无需替换」，死出口留在池里、
+4 个号一直走兜底。根因不是某一分支写错，而是**「出口死活」这件事在网关进程外不可见**：
+预检结论只活在进程内缓存里（且只有 true/false，没有原因），外部能看到的只有账号 checkin，
+而 checkin 走的是兜底路径。同一个盲区还连带三处：rotate 后只看 checkin 会假报「rotate 后复活」；
+新候选 / 增补的 `probe_settled` 同样只判账号；容器里无 `/root/.sk` 时 `curl_ok` 直接返回
+True，无主出口永远判活。
+
+**改动（网关）**：
+- `internal/proxy`：`EgressKey(raw)` 出口归一化键（去 scheme / 凭据、`host:port` 小写，
+  与 `pool-heal.py` 的 `ekey` 同一个键）；`ProxyPool.Entries()`（副本）—— 没有它，网关只知道
+  账号在用的出口，探不到池里还没分配的候选。
+- `internal/server/proxyhealth.go`：`probeEntry` 记住失败原因 `err`；`record` 带 error；
+  `state/snapshot/keys/failureCount` 输出快照（`exitState{proxy,ok,err,age_sec}`）；
+  `probeProxy` 拆成 `probeExitNow`（同步可复用）+ `runProbe`（测试注入 `probeExitFn`）；
+  `forceProbeExit`（强制重探，跳过 10 分钟 TTL）；`ProxyExitsFailed()`。
+- 新端点 `/admin/api/exits`（`internal/server/admin_exits.go`）：`GET` 拿快照；
+  `POST {"action":"probe"[,"proxy":"host:port"]}` 立刻重探单条 / 全部已知出口（并发上限 4，
+  `WithoutCancel` 保证调用方断连也探完）。**只允许已知出口**（已探测 / 账号在用 / 代理池配置），
+  拒绝任意 URL（管理口令不该变成内网探测器）；`proxy` 一律归一化 host:port，凭据不进响应。
+- `/healthz` 与 `/admin/api/overview` 新增 `exits_failed`（`statusPayload` 单一来源）；
+  `/admin/api/checkin` 每条结果带 `exit` 字段（账号成功但出口预检失败时一眼可见）。
+
+**改动（`scripts/pool-heal.py`）**：
+- `exit_snapshot(force_label, force)` / `probe_exits` 语义收进一个函数：读 `/admin/api/exits`，
+  **端点缺失（旧版 / 回滚）返回 None，自动退回账号 checkin 口径**，行为与旧版一致。
+- 判定逻辑拆成纯函数 `exit_is_dead` / `account_verdict` / `judge_exit`（`--selfcheck` 覆盖：
+  407 + 账号成功 → 死；预检通过 + 账号失败 → 按旧口径细分；无预检结论 → 旧行为）。
+  优先级：**出口预检失败 > 账号 checkin 结果**。
+- `find_dead`：缺失结论时强制重探（无主出口也能判，替代容器里恒真的 `curl_ok`）；
+  「全池出口预检失败」时先确认全局兜底路径还通（有账号 checkin 成功）才动池子，
+  否则视为整体网络 / 上游故障本轮不动（防止把能用的池子清空）。
+- `probe_settled(aid, label, ...)`：**出口预检 + 账号 checkin 两边都要通**才算复活，
+  每次都强制重探（跳过 TTL）；rotate / 新候选 / 增补三处统一走它；新候选 / 增补的
+  `assign-proxy` 改为带 `proxy=<新出口>`（不再依赖 least-used 恰好选中新候选）。
+
+**测试**：`internal/server/admin_exits_test.go`（失败出口可查询且带原因/凭据不外泄、
+强制重探绕过 TTL、未知出口 400、探全部已知出口覆盖池 + 账号、方法/action/坏 JSON、
+checkin 结果带 `exit`）；`internal/proxy/proxy_test.go`（EgressKey 跨形态归一、Entries 副本）；
+`pool-heal.py --selfcheck` 新增 10 条判据断言；`go test -race` 两个包全绿，
+`lint.sh --no-test` 通过；覆盖率：`handleAdminExits` 100% / `exitKeys` 95.5% / `probeExitKeys` 91.7%。
+本机对线上 v0.3.18（尚无新端点）跑了一轮 pool-heal（临时池文件）：日志
+`网关未提供 /admin/api/exits（旧版），按账号 checkin 判活` → 13 条全活 → `无需替换`，池文件未改。
+
+**发布与部署（2026-12-25，tag `v0.3.19`）**：
+- 提交 `b68ef4a` → tag `v0.3.19` 推送，CI 与 image.yml 均成功（digest
+  `sha256:c8edf49a48e0…52c3792d`）；`sh scripts/deploy-altare.sh v0.3.19` 上线。
+- 上线复核：`/healthz` `version=v0.3.19`、`exits_failed=0`、13 账号 / ready=11 /
+  degraded=0 / canary_ok=true / lane_drift=0；`GET /admin/api/exits` 10 条出口全 `ok`
+  （凭据未进响应）；`POST {"action":"probe","proxy":"198.65.8.40:6997"}` 1.5s 返回新快照
+  （日志 `出口代理可用`），未知出口 `169.254.169.254:80` 回 400；容器内 `[pool-heal]`
+  01:12 首轮走新路径 `池 10 账号 13 出口 10` 全活 `无需替换`；本机再跑一轮 pool-heal
+  （临时池文件）池文件零改动；`audit.py` 8 项 0 FAIL / 2 WARN（同前）。
+
+## 144. 2026-12-25 二次扫描（38 条 / glyph-cluster 下线）+ 停用负余额号 + models-diff 漂移分级 / `--sync` + body cap WARN 只报未拒请求
+
+**扫描（线上 v0.3.19 / HEAD f15616c，08:35Z–08:45Z）**：
+
+- 客户端 `latest.yml` 仍 **0.3.61**（与 `AppVersion` 一致，零漂移）；`lane=10 / lane_compiled=10 /
+  lane_upstream=10 / lane_drift=0`、`canary_ok=true`。
+- **目录 39 → 38，`glyph-cluster` 下线**；同日仍在摇摆：08:36Z 拉取是 38 条 16 免费 / 默认
+  `glm-5.3-flash`，08:40Z 回到 38 条 3 免费 / 35 付费 / 默认 `nemotron-3.5-lightning-free`
+  （13 个 flash 档 0 ↔ 0.1/0.2）。`docs/models.md` 按 08:44Z 快照用 `--sync` 重写（只删了 `glyph-cluster` 一行）。
+- 线上 `audit.py` 10 项 **0 FAIL / 2 WARN**（`model_not_found` 8、`dup_body_400` 159），
+  跨快照对账三项相等。近 13.5h 2000 条日志：200 1050 / **502 595** / 400 330 / 499 18 / 504 4 / 408 3；
+  502 里 **573 是 `deepseek-v4.1-flash`**，全部来自单客户端 `111.91.28.65`（AsyncOpenAI/Python 2.37.0），
+  2m 空闲超时 405 + unexpected EOF 189，分散 12 个账号、p50 延迟 121s → 上游长流式行为，非网关/号池；
+  400 里 body cap 322（>192512 B，okhttp 151 + AsyncOpenAI 85，qwen-4-35b-a3b 158 / claude-haiku-5-5 89）、
+  `nemotron-3.5-lightning-free not available` 8（messages 4 / responses 4，默认模型端点问题，未动）。
+- 号池：13 账号 / 10 出口，`exits_failed=0`、10 条出口预检全 ok、`[pool-heal]` 08:16Z 全活无需替换；
+  `ready=9` / `quota_fresh=10` / degraded=0 / blocked=0。4 个号异常：`zupxzenogljb` 余额 **-15.81**（quota_age 1440s）、
+  `liziwww235` / `ming49798` 余额 0 且 quota 20min 未刷新、`bharatarelli203` 当日额度用完（14:33Z 恢复）。
+  `healthz.quota_due=0` 与 accounts 里 3 条 `quota_due=true` 同名不同义（6h `GuardStaleAfter` vs 15min `QuotaStaleAfter`），已记录未改。
+
+**处置**：`zupxzenogljb` 用 `POST /admin/api/accounts {"action":"toggle","id":"f4c3e26c8cc7ab1b"}`
+停用（enabled=false，账号仍在池里但不再被调度；它原先占用的出口 `…edge-7…:7143` 空闲）。
+
+**改动**：
+
+- `scripts/models-diff.py`：漂移分两级——**结构性**（增 / 删 / ctx / max）退出码 1、**计费**
+  （只动 Theos/次）只报告退出码 0（`--strict-billing` 才失败），本轮 14 处漂移里 13 处是后者；
+  新增 `--sync <快照> [docs/models.md]` 按快照重写表格（按 (Theos, ID) 排序，保留名称 / 说明，
+  新增行标注「自动同步（日期，待补说明）」，写完提示改文档头部条数 / 默认模型）；
+  新增 `--selfcheck`（分级 / 结构性判据 / sync 排序与保留说明 / sync 后零漂移）并接进 `scripts/lint.sh`。
+- `scripts/drift-check.sh`：退出码注释同步（计费摆动不算失败）；
+  `scripts/README.md` 补 `models-diff.py` 一行。
+- `internal/server/reqlog.go`：body cap 已拒（400）的请求不再标 `BodyNearCap` 也不打
+  「上游请求体接近静默截断阈值」WARN —— 扫描里 322 条 400 全在打这条「接近」告警（其实已拒）；
+  `reqlog_test.go` 新增「已被 body cap 拒绝」子用例（400 + 不标 `BodyNearCap`）。
+- `docs/models.md`：头部改成 12-25 08:44Z 观测（38 条 3 免费 / 默认 nemotron、glyph-cluster 下线、
+  当日摇摆序列）、写明 `models-diff.py` 两级判据与 `--sync`、删掉 `glyph-cluster` 的 256k 说明。
+
+**测试**：`models-diff.py --selfcheck` OK；`go test ./...` 全绿；`sh scripts/lint.sh --no-test` 通过
+（pool-heal + models-diff 两个 selfcheck、前端冒烟）。`models-diff.py` 对 08:44Z 快照与同步后的文档零差异。
+
+**发布与部署（2026-12-25，tag `v0.3.20`）**：
+
+- 提交 `15b5bc4` → tag `v0.3.20` 推送，image.yml 成功（digest `sha256:eef60c1f1d92…0cf6f`）；
+  `sh scripts/deploy-altare.sh v0.3.20` 上线（`/healthz.version=v0.3.20`、`lane_drift=0`、`exits_failed=0`）。
+- **上线后新发现：默认模型 `nemotron-3.5-lightning-free` 被上游全端点拒绝**
+  （`Model 'nemotron-3.5-lightning-free' is not available on this endpoint.`，chat / messages / responses
+  实测均 400）—— 重启后进程内 `modelAvail` 事实表为空，canary 选了默认模型直接失败，`canary_ok=false`、
+  `audit.py` 1 FAIL。而事实表的阈值是「5 分钟内 2 次失败才进入 10 分钟不可用窗口」，
+  canary 机15 分钟一次、永远凑不到 2 次 → 不会自己降级（这是扫描里 P2-7 的同一根因，本轮未改代码）。
+- **临时处置（配置）**：`POST /admin/api/settings {"fallback_model":"flint-v1.1"}` —— 实测
+  `flint-v1.1` / `beam-contributor` 在当前目录免费且 chat / responses / messages 三端点都 200，
+  `flint-v1.1` 是 2026-12-21 起长期免费、上下文 262k。设置后 `default_model=flint-v1.1`，
+  09:28:46Z 下一轮 canary 通过（`canary_ok=true` / `canary_model=flint-v1.1`），`audit.py` 8 项 **0 FAIL / 2 WARN**。
+  **待办**：上游修好 nemotron 后把 `fallback_model` 改回空（否则目录默认模型永远被钉在 `flint-v1.1`）；
+  更具要的是修「单次 `not available on this endpoint` 不降级」的根因（阈值 `modelUnavailMinFails=2` +
+  TTL 10 分钟 < canary 15 分钟周期）。
+- 重启复核：/data 保留 —— `zupxzenogljb` 仍 `enabled=false`；10 条出口预检全 ok；
+  `[pool-heal]` 09:14Z 轮死 1 条出口（`your.com` 一个）→ rotate 后复活；账号 ready=9 / degraded=0 / blocked=0；
+  重启后 `quota_fresh` 在一段时间内为 0（额度快照需重新探测，未影响 ready）。
+
+**续（同日，tag `v0.3.21`）：修 P2-7 根因 + `fallback_model` 改回空**
+
+- **根因**（v0.3.20 重启后 canary 红）：`modelhealth.go` 的 `modelAvail` 要求「5 分钟窗口内
+  2 次失败」才把模型记进 10 分钟不可用窗口；canary 每 15 分钟才一轮、每次只贡献 1 次失败，
+  计数窗口早已过期 → 永远凑不够 2 次 → 默认模型不降级、`canary_ok` 永远 false。
+  且 TTL 10 分钟 < canary 15 分钟周期，就算记上了也会在下一轮自检前悄悄过期。
+- **改动**（`internal/server/modelhealth.go`）：`not available on this endpoint` 这类确定性拒绝
+  **一次即事实**（删掉 5 分钟 / 2 次失败观察窗口与 `firstFail` / `fails` 字段）；
+  不可用 TTL 10 分钟 → **45 分钟**（≥ 3 个 canary 周期）；任一次成功（含用户显式调用）仍立刻清零恢复。
+  `defaultModelID` / `canaryModel` 跳过不可用模型的事实驱动降级不变。
+- **测试**（`modelhealth_test.go`）：`TestModelAvailTwoFailsThenUnavailable` →
+  `TestModelAvailOneFailMarksUnavailable`（一次失败即不可用、TTL 内保持 / 过期恢复、
+  TTL > 15 分钟 canary 周期、`noteOK` 立刻清）；`TestModelNotFoundDegradesDefault` 改为单次 400 即断言默认降到 m2。
+- **发布与处置**：`go test ./...` 全绿、`lint.sh --no-test` 通过 → tag `v0.3.21` 上线
+  （`/healthz.version=v0.3.21`）；上游此时已恢复 `nemotron-3.5-lightning-free`（实测 chat 200）→
+  `POST /admin/api/settings {"fallback_model":""}` 改回空，`default_model` 回到目录默认
+  `nemotron-3.5-lightning-free`，canary 通过（`canary_ok=true` / `canary_model=nemotron-3.5-lightning-free`）。
